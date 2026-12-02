@@ -111,6 +111,11 @@ fn parse_ref(git_ref: &str) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
+    // clap prints "cadep x.y.z" and has no version template, so the flag is handled here
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("v{}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     match run(Cli::parse().command) {
         Ok(code) => code,
         Err(e) => {
