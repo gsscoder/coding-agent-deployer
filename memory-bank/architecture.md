@@ -19,7 +19,7 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 | `src/git.rs` | Source access | `expand_shorthand`, `ensure_cache`, `fetch`, `ensure_commit`, `list_tree` (`Tree`), `read_blob`; git-missing error |
 | `src/agents.rs` | Coding agent profiles | `Profile`, static `PROFILES`; name pattern and `check_name`; `is_windows_reserved`; `Frontmatter` key scanner; Claude Code agent check |
 | `src/scan.rs` | Discovery | `scan(tree, read)`: skill roots, agent candidates, validation, tags, non-UTF-8 paths, duplicates, skill file path safety |
-| `src/repo.rs` | Commands | `repo add/list/show/fetch/remove`; `scan_for(url, commit)`: scan cache hit or rescan |
+| `src/repo.rs` | Commands | `repo add/list/show/fetch/set-ref/remove`; `scan_for(url, commit)`: scan cache hit or rescan |
 | `src/target.rs` | Target core | `TargetDir`, `Report`, `FileState`; target resolution, home refusal, header and summary; location, change detection, conflicts, guarded write and delete; `matches_pattern`; `source`, `subject` |
 | `src/deploy.rs` | Commands | `deploy`, `undeploy`, `list` |
 | `src/set_asset.rs` | Commands | `set-asset`: script plan, interactive `dialoguer::MultiSelect` list, pure `interactive_plan` |
@@ -56,7 +56,7 @@ main
 
 ## Data Flow
 ### Register and fetch (`repo.rs`)
-`expand_shorthand` → `ensure_cache` (`init --bare`, `gc.auto 0`) → `fetch` (`--depth 1`, ref or `HEAD`, `rev-parse FETCH_HEAD`) → `scan_for` → `list_tree` + `read_blob` → `scan::scan` → scan cache → config save last; `repo add` failure leaves the config unchanged
+`expand_shorthand` → `ensure_cache` (`init --bare`, `gc.auto 0`) → `fetch` (`--depth 1`, ref or `HEAD`, `rev-parse FETCH_HEAD`) → `scan_for` → `list_tree` + `read_blob` → `scan::scan` → scan cache → config save last; `repo add` failure leaves the config unchanged; `repo set-ref` runs the same fetch and scan at the new ref, then sets `ref` and `commit` together; targets change only with `update`
 ### Target command (`deploy`, `undeploy`, `list`, `set-asset`, `update`)
 1. `TargetDir::resolve` (canonical dir, not home, present coding agents) or `TargetDir::absent` (`undeploy` of a deleted dir); failure here prints only `error:` (no header, no summary)
 2. `TargetDir::run(body)`: header → `body(&mut Report)` → an `Err` from `body` is printed and counted as one error → `Report::finish`: reload hints for coding agents with changed files, summary line, exit code

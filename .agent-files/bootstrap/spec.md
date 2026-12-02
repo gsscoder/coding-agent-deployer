@@ -155,6 +155,7 @@ cadep repo add <alias> <url> [--ref <ref>]
 cadep repo list
 cadep repo show <alias>
 cadep repo fetch [<alias>]
+cadep repo set-ref <alias> <ref>
 cadep repo remove <alias>
 
 cadep deploy    <alias> <target> [--force]
@@ -190,6 +191,17 @@ cadep update    <target> [--force]
 ### repo fetch
 - No alias: all aliases; fetch, update `repos[].commit`, scan; targets do not change
 - Output per alias: old and new short commit, or `up to date`
+
+### repo set-ref
+- Alias must exist in the config
+- Ref `HEAD` counts as no ref, for the stored ref and for the argument
+- `<ref>` must not be empty (`ref must not be empty`) and must not start with `-` (`invalid ref '<ref>': a ref must not start with '-'`); else usage error, exit 2, config unchanged
+- Same ref: no fetch; row on stdout `<alias>`, `ref <ref> unchanged: nothing done`; exit 0
+- Else: fetch and scan at the new ref first; on any failure, the config does not change
+- On success: set the `ref` field (removed when the new ref is `HEAD`) and `repos[].commit` together; save the config
+- Output on stdout: row `<alias>`, `<old ref> → <new ref>`, `<old short commit> → <new short commit>`; absent ref shown as `HEAD`
+- Targets and their records do not change; only `update` moves them
+- The commit changed and a target has records of this alias: hint on stderr `deployed in: <target paths joined by ", ">; run cadep update <target>`
 
 ### repo remove
 - Refused while any target has a record with this alias; the error lists those target paths
@@ -242,7 +254,7 @@ Materializes (`on`) or dematerializes (`off`) records of one kind in a target.
 - The list sets a state; it does not toggle
 
 ### update
-For each record; new commit = `repos[].commit` of its alias (no fetch; `repo fetch` moves sources):
+For each record; new commit = `repos[].commit` of its alias (no fetch; `repo fetch` and `repo set-ref` move sources):
 - Same commit: skip
 - Asset still in the new scan with a tag for the record coding agent:
   - Active: changed: error, unless `--force`; else delete the old files, write the new files; set `commit` and `path`

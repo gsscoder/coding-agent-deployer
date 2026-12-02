@@ -1949,3 +1949,223 @@ fn version_flag_prints_the_package_version() {
         );
     }
 }
+
+// repo set-ref
+
+/// Source with branch `stable` at the first commit and HEAD one commit ahead, registered as `src`
+/// at HEAD; returns the source, the `stable` commit and the HEAD commit
+fn source_with_stable_branch(env: &Env) -> (common::Source, String, String) {
+    let (source, stable) = source_with_assets();
+    source.git(&["branch", "stable"]);
+    let head = source.commit(
+        &[(
+            "agents/new.md",
+            b"---\nname: new\ndescription: does new\n---\n",
+        )],
+        &[],
+    );
+    let added = env.run(&["repo", "add", "src", &source.url()]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    (source, stable, head)
+}
+
+/// Points the url of the first repo of the config at a missing path: any fetch fails
+fn break_first_url(env: &Env) -> serde_json::Value {
+    let mut config = env.config_json();
+    config["repos"][0]["url"] = path_str(&env.home.path().join("gone")).into();
+    write_config(env, &config);
+    config
+}
+
+#[test]
+fn repo_set_ref_moves_the_ref_and_the_commit_of_the_repo() {
+    let env = Env::new();
+    let (_source, stable, head) = source_with_stable_branch(&env);
+    assert_eq!(env.config_json()["repos"][0]["commit"], head.as_str());
+
+    let moved = env.run(&["repo", "set-ref", "src", "stable"]);
+    assert_eq!(code(&moved), 0, "{}", stderr(&moved));
+    assert_eq!(
+        stdout(&moved),
+        format!(
+            "src\tHEAD \u{2192} stable\t{} \u{2192} {}\n",
+            &head[..7],
+            &stable[..7]
+        )
+    );
+    let repo = &env.config_json()["repos"][0];
+    assert_eq!(repo["ref"], "stable");
+    assert_eq!(repo["commit"], stable.as_str());
+    assert_eq!(stderr(&moved), "");
+}
+
+#[test]
+fn repo_set_ref_to_the_same_ref_does_nothing_and_does_not_fetch() {
+    let env = Env::new();
+    let (source, _) = source_with_assets();
+    source.git(&["branch", "stable"]);
+    let added = env.run(&["repo", "add", "src", &source.url(), "--ref", "stable"]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    // a fetch would fail: the missing url proves that none happens
+    let config = break_first_url(&env);
+
+    let same = env.run(&["repo", "set-ref", "src", "stable"]);
+    assert_eq!(code(&same), 0, "{}", stderr(&same));
+    assert_eq!(stdout(&same), "src\tref stable unchanged: nothing done\n");
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_set_ref_head_is_the_same_as_an_absent_ref() {
+    let env = Env::new();
+    let _source = source_with_stable_branch(&env);
+    // absent ref and stored `HEAD` both count as HEAD; the missing url proves that no fetch happens
+    let mut config = break_first_url(&env);
+    for stored in [None, Some("HEAD")] {
+        if let Some(stored) = stored {
+            config["repos"][0]["ref"] = stored.into();
+        }
+        write_config(&env, &config);
+        let same = env.run(&["repo", "set-ref", "src", "HEAD"]);
+        assert_eq!(code(&same), 0, "{}", stderr(&same));
+        assert_eq!(stdout(&same), "src\tref HEAD unchanged: nothing done\n");
+        assert_eq!(env.config_json(), config);
+    }
+}
+
+#[test]
+fn repo_set_ref_from_a_branch_to_head_removes_the_ref_field() {
+    let env = Env::new();
+    let (_source, stable, head) = source_with_stable_branch(&env);
+    let on_branch = env.run(&["repo", "set-ref", "src", "stable"]);
+    assert_eq!(code(&on_branch), 0, "{}", stderr(&on_branch));
+    assert_eq!(env.config_json()["repos"][0]["ref"], "stable");
+
+    let on_head = env.run(&["repo", "set-ref", "src", "HEAD"]);
+    assert_eq!(code(&on_head), 0, "{}", stderr(&on_head));
+    assert_eq!(
+        stdout(&on_head),
+        format!(
+            "src\tstable \u{2192} HEAD\t{} \u{2192} {}\n",
+            &stable[..7],
+            &head[..7]
+        )
+    );
+    let repo = &env.config_json()["repos"][0];
+    assert!(repo.get("ref").is_none(), "{repo}");
+    assert_eq!(repo["commit"], head.as_str());
+}
+
+#[test]
+fn repo_set_ref_to_a_bad_ref_fails_and_leaves_the_config_unchanged() {
+    let env = Env::new();
+    let _source = source_with_stable_branch(&env);
+    let config = env.config_json();
+
+    let moved = env.run(&["repo", "set-ref", "src", "no-such-ref"]);
+    assert_eq!(code(&moved), 1);
+    assert!(stderr(&moved).contains("error: "), "{}", stderr(&moved));
+    assert_eq!(stdout(&moved), "");
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_set_ref_of_an_unknown_alias_fails() {
+    let env = Env::new();
+    let _source = source_with_stable_branch(&env);
+    let config = env.config_json();
+
+    let moved = env.run(&["repo", "set-ref", "nope", "stable"]);
+    assert_eq!(code(&moved), 1);
+    assert!(stderr(&moved).contains("nope"), "{}", stderr(&moved));
+    assert_eq!(stdout(&moved), "");
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_set_ref_with_an_empty_ref_is_a_usage_error() {
+    let env = Env::new();
+    let _source = source_with_stable_branch(&env);
+    let config = env.config_json();
+
+    let moved = env.run(&["repo", "set-ref", "src", ""]);
+    assert_eq!(code(&moved), 2);
+    // the message tells the command exists and the value parser rejected the ref
+    assert!(
+        stderr(&moved).contains("ref must not be empty"),
+        "{}",
+        stderr(&moved)
+    );
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_set_ref_with_a_ref_starting_with_a_dash_is_a_usage_error() {
+    let env = Env::new();
+    let _source = source_with_stable_branch(&env);
+    let config = env.config_json();
+
+    for args in [
+        ["repo", "set-ref", "src", "-x"].as_slice(),
+        ["repo", "set-ref", "src", "--", "-x"].as_slice(),
+    ] {
+        let moved = env.run(args);
+        assert_eq!(code(&moved), 2, "{args:?}");
+        assert!(
+            stderr(&moved).contains("invalid ref '-x': a ref must not start with '-'"),
+            "{args:?}: {}",
+            stderr(&moved)
+        );
+        assert_eq!(env.config_json(), config, "{args:?}");
+    }
+}
+
+#[test]
+fn repo_set_ref_does_not_change_targets_until_update() {
+    const AGENT_FOO_V2: &[u8] = b"---\nname: foo\ndescription: does foo v2\n---\n";
+    let env = Env::new();
+    let (source, target) = deployed_target(&env);
+    let old = env.config_json()["repos"][0]["commit"].clone();
+    // branch `stable` has one commit more than HEAD
+    source.git(&["branch", "same"]);
+    source.git(&["checkout", "-q", "-b", "stable"]);
+    let new = source.commit(&[("agents/review/foo.md", AGENT_FOO_V2)], &[]);
+    source.git(&["checkout", "-q", "-"]);
+
+    let agent = target.path().join(".claude").join("agents").join("foo.md");
+    let skill = target.path().join(".claude").join("skills").join("bar");
+    let skill = skill.join("SKILL.md");
+    let agent_before = std::fs::read(&agent).expect("read agent");
+    let skill_before = std::fs::read(&skill).expect("read skill");
+
+    // same commit under another ref: no target is behind, so no hint
+    let same = env.run(&["repo", "set-ref", "src", "same"]);
+    assert_eq!(code(&same), 0, "{}", stderr(&same));
+    assert_eq!(env.config_json()["repos"][0]["commit"], old);
+    assert_eq!(stderr(&same), "");
+
+    let moved = env.run(&["repo", "set-ref", "src", "stable"]);
+    assert_eq!(code(&moved), 0, "{}", stderr(&moved));
+    assert_eq!(env.config_json()["repos"][0]["commit"], new.as_str());
+    for record in first_records(&env) {
+        assert_eq!(record["commit"], old);
+    }
+    let dir = path_str(target.path());
+    assert_eq!(std::fs::read(&agent).expect("read agent"), agent_before);
+    assert_eq!(std::fs::read(&skill).expect("read skill"), skill_before);
+    assert_eq!(
+        stderr(&moved),
+        format!(
+            "deployed in: {}; run cadep update <target>\n",
+            target_key(target.path())
+        )
+    );
+
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    for record in first_records(&env) {
+        assert_eq!(record["commit"], new.as_str());
+    }
+    assert_eq!(std::fs::read(&agent).expect("read agent"), AGENT_FOO_V2);
+    assert_eq!(std::fs::read(&skill).expect("read skill"), skill_before);
+}

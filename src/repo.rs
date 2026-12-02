@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::mem;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -136,16 +137,46 @@ pub fn fetch(alias: Option<&str>) -> Result<ExitCode> {
     Ok(code)
 }
 
+/// Row on a changed ref: alias, old and new ref, old and new short commit; else alias and
+/// `unchanged`. The hint on stderr names the targets that `update` must move; none when the
+/// commit is the same
+pub fn set_ref(alias: &str, git_ref: &str) -> Result<ExitCode> {
+    let path = state::config_path()?;
+    let mut config = Config::load(&path)?;
+    let index = alias_index(&config, alias)?;
+    let repo = &mut config.repos[index];
+    if repo.git_ref.as_deref().unwrap_or("HEAD") == git_ref {
+        print_row(format_args!(
+            "{alias}\tref {git_ref} unchanged: nothing done"
+        ))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let new_ref = Some(git_ref).filter(|git_ref| *git_ref != "HEAD");
+    let scan = fetch_scan(&repo.url, new_ref)?;
+    let old_ref = mem::replace(&mut repo.git_ref, new_ref.map(str::to_owned));
+    let old_commit = mem::replace(&mut repo.commit, scan.commit);
+    config.save(&path)?;
+    print_row(format_args!(
+        "{alias}\t{} → {git_ref}\t{} → {}",
+        old_ref.as_deref().unwrap_or("HEAD"),
+        short(&old_commit),
+        short(&config.repos[index].commit)
+    ))?;
+    let deployed_in = deployed_in(&config, alias);
+    if old_commit != config.repos[index].commit && !deployed_in.is_empty() {
+        eprintln!(
+            "deployed in: {}; run cadep update <target>",
+            deployed_in.join(", ")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn remove(alias: &str) -> Result<ExitCode> {
     let path = state::config_path()?;
     let mut config = Config::load(&path)?;
     let index = alias_index(&config, alias)?;
-    let deployed_in: Vec<&str> = config
-        .targets
-        .iter()
-        .filter(|target| target.records.iter().any(|record| record.alias == alias))
-        .map(|target| target.path.as_str())
-        .collect();
+    let deployed_in = deployed_in(&config, alias);
     if !deployed_in.is_empty() {
         bail!(
             "alias `{alias}` is deployed in: {}; undeploy it first",
@@ -210,6 +241,16 @@ fn alias_index(config: &Config, alias: &str) -> Result<usize> {
         .iter()
         .position(|repo| repo.alias == alias)
         .with_context(|| format!("unknown alias `{alias}`"))
+}
+
+/// Paths of the targets that hold records of `alias`
+fn deployed_in<'a>(config: &'a Config, alias: &str) -> Vec<&'a str> {
+    config
+        .targets
+        .iter()
+        .filter(|target| target.records.iter().any(|record| record.alias == alias))
+        .map(|target| target.path.as_str())
+        .collect()
 }
 
 /// Valid assets per coding agent id, e.g. `claude-code=3`; comma-joined

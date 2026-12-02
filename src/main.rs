@@ -82,6 +82,12 @@ enum RepoCommand {
     Show { alias: String },
     /// Fetch one source, or all sources
     Fetch { alias: Option<String> },
+    /// Change the ref of a source and fetch it; targets change only with `update`
+    SetRef {
+        alias: String,
+        #[arg(value_name = "REF", allow_hyphen_values = true, value_parser = parse_ref)]
+        git_ref: String,
+    },
     /// Unregister a source
     Remove { alias: String },
 }
@@ -90,6 +96,18 @@ enum RepoCommand {
 pub enum Switch {
     On,
     Off,
+}
+
+fn parse_ref(git_ref: &str) -> Result<String, String> {
+    if git_ref.is_empty() {
+        return Err("ref must not be empty".to_owned());
+    }
+    if git_ref.starts_with('-') {
+        return Err(format!(
+            "invalid ref '{git_ref}': a ref must not start with '-'"
+        ));
+    }
+    Ok(git_ref.to_owned())
 }
 
 fn main() -> ExitCode {
@@ -112,6 +130,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Repo(RepoCommand::List) => repo::list(),
         Command::Repo(RepoCommand::Show { alias }) => repo::show(&alias),
         Command::Repo(RepoCommand::Fetch { alias }) => repo::fetch(alias.as_deref()),
+        Command::Repo(RepoCommand::SetRef { alias, git_ref }) => repo::set_ref(&alias, &git_ref),
         Command::Repo(RepoCommand::Remove { alias }) => repo::remove(&alias),
         Command::Deploy {
             alias,
