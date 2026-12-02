@@ -1,0 +1,254 @@
+use std::borrow::Cow;
+use std::fmt;
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+
+use crate::agents::{PROFILES, matches_name_pattern};
+use crate::git;
+use crate::scan;
+use crate::state::{self, Asset, Config, RepoEntry, Scan, short};
+
+const CADEP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn add(alias: &str, url: &str, git_ref: Option<&str>) -> Result<ExitCode> {
+    if !matches_name_pattern(alias) {
+        bail!("invalid alias `{alias}`: does not match ^[a-z0-9]+(-[a-z0-9]+)*$");
+    }
+    let path = state::config_path()?;
+    let mut config = Config::load(&path)?;
+    if config.repos.iter().any(|repo| repo.alias == alias) {
+        bail!("alias `{alias}` already exists");
+    }
+    let url = git::expand_shorthand(url)?;
+    if let Some(other) = config.repos.iter().find(|repo| repo.url == url) {
+        bail!("url {url} is already registered as `{}`", other.alias);
+    }
+    let Scan { commit, assets, .. } = fetch_scan(&url, git_ref)?;
+    let invalid = assets
+        .iter()
+        .filter(|asset| asset.invalid.is_some())
+        .count();
+    let summary = format!(
+        "added {alias} at {}: {} invalid={invalid}",
+        short(&commit),
+        tag_counts(&assets)
+    );
+    config.repos.push(RepoEntry {
+        alias: alias.to_owned(),
+        url,
+        git_ref: git_ref.map(str::to_owned),
+        commit,
+    });
+    config.save(&path)?;
+    eprintln!("{summary}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Row per alias: alias, url, ref, short commit, asset count per tag
+pub fn list() -> Result<ExitCode> {
+    let config = Config::load(&state::config_path()?)?;
+    if config.repos.is_empty() {
+        eprintln!("no sources registered");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut code = ExitCode::SUCCESS;
+    for repo in &config.repos {
+        let counts = match scan_for(&repo.url, &repo.commit) {
+            Ok(scan) => tag_counts(&scan.assets),
+            Err(e) => {
+                eprintln!("error: {}: {e:#}", repo.alias);
+                code = ExitCode::FAILURE;
+                String::new()
+            }
+        };
+        print_row(format_args!(
+            "{}\t{}\t{}\t{}\t{counts}",
+            repo.alias,
+            repo.url,
+            repo.git_ref.as_deref().unwrap_or("HEAD"),
+            short(&repo.commit)
+        ))?;
+    }
+    Ok(code)
+}
+
+/// Row per asset: kind, name, tags, path; invalid asset: kind, name, `invalid`, path, reason
+pub fn show(alias: &str) -> Result<ExitCode> {
+    let config = Config::load(&state::config_path()?)?;
+    let repo = &config.repos[alias_index(&config, alias)?];
+    for asset in scan_for(&repo.url, &repo.commit)?.assets {
+        let kind = asset.kind;
+        match asset.invalid {
+            None => print_row(format_args!(
+                "{kind}\t{}\t{}\t{}",
+                printable(&asset.name),
+                asset.tags.join(","),
+                printable(&asset.path)
+            ))?,
+            Some(reason) => print_row(format_args!(
+                "{kind}\t{}\tinvalid\t{}\t{}",
+                printable(&asset.name),
+                printable(&asset.path),
+                printable(&reason)
+            ))?,
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Row per alias: alias, old and new short commit, or alias and `up to date`
+pub fn fetch(alias: Option<&str>) -> Result<ExitCode> {
+    let path = state::config_path()?;
+    let mut config = Config::load(&path)?;
+    if let Some(alias) = alias {
+        alias_index(&config, alias)?;
+    }
+    let mut code = ExitCode::SUCCESS;
+    let selected = config
+        .repos
+        .iter_mut()
+        .filter(|repo| alias.is_none_or(|alias| repo.alias == alias));
+    for repo in selected {
+        match fetch_scan(&repo.url, repo.git_ref.as_deref()) {
+            Ok(scan) if scan.commit == repo.commit => {
+                print_row(format_args!("{}\tup to date", repo.alias))?;
+            }
+            Ok(scan) => {
+                print_row(format_args!(
+                    "{}\t{}\t{}",
+                    repo.alias,
+                    short(&repo.commit),
+                    short(&scan.commit)
+                ))?;
+                repo.commit = scan.commit;
+            }
+            Err(e) => {
+                eprintln!("error: {}: {e:#}", repo.alias);
+                code = ExitCode::FAILURE;
+            }
+        }
+    }
+    config.save(&path)?;
+    Ok(code)
+}
+
+pub fn remove(alias: &str) -> Result<ExitCode> {
+    let path = state::config_path()?;
+    let mut config = Config::load(&path)?;
+    let index = alias_index(&config, alias)?;
+    let deployed_in: Vec<&str> = config
+        .targets
+        .iter()
+        .filter(|target| target.records.iter().any(|record| record.alias == alias))
+        .map(|target| target.path.as_str())
+        .collect();
+    if !deployed_in.is_empty() {
+        bail!(
+            "alias `{alias}` is deployed in: {}; undeploy it first",
+            deployed_in.join(", ")
+        );
+    }
+    let repo = config.repos.remove(index);
+    config.save(&path)?;
+    let cache = state::source_cache_path(&repo.url)?;
+    ignore_missing(fs::remove_dir_all(&cache), &cache)?;
+    let scan_cache = state::scan_cache_path(&repo.url)?;
+    ignore_missing(fs::remove_file(&scan_cache), &scan_cache)?;
+    eprintln!("removed {alias}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Scan of `commit`: from the scan cache when it matches `commit` and this cadep version,
+/// else discovered again and written to the scan cache; fetches `commit` when the source
+/// cache lacks it
+pub fn scan_for(url: &str, commit: &str) -> Result<Scan> {
+    let cache = state::source_cache_path(url)?;
+    git::ensure_cache(&cache)?;
+    git::ensure_commit(&cache, url, commit)?;
+    let scan_cache = state::scan_cache_path(url)?;
+    if let Some(scan) = state::load_scan(&scan_cache)?
+        && scan.commit == commit
+        && scan.cadep_version == CADEP_VERSION
+    {
+        return Ok(scan);
+    }
+    let tree = git::list_tree(&cache, commit)?;
+    let assets = scan::scan(&tree, |path| git::read_blob(&cache, commit, path))?;
+    let scan = Scan {
+        commit: commit.to_owned(),
+        cadep_version: CADEP_VERSION.to_owned(),
+        assets,
+    };
+    state::write_json(&scan_cache, &scan)?;
+    Ok(scan)
+}
+
+/// Prints one data row on stdout; a closed pipe (`cadep repo show x | head`) is not an error: the
+/// reader wants no more rows, so they are dropped
+pub fn print_row(row: fmt::Arguments<'_>) -> Result<()> {
+    match writeln!(io::stdout(), "{row}") {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e).context("cannot write to stdout"),
+        _ => Ok(()),
+    }
+}
+
+/// Fetches `git_ref` (remote HEAD when absent) and returns the scan of the fetched commit
+fn fetch_scan(url: &str, git_ref: Option<&str>) -> Result<Scan> {
+    let cache = state::source_cache_path(url)?;
+    git::ensure_cache(&cache)?;
+    let commit = git::fetch(&cache, url, git_ref)?;
+    scan_for(url, &commit)
+}
+
+fn alias_index(config: &Config, alias: &str) -> Result<usize> {
+    config
+        .repos
+        .iter()
+        .position(|repo| repo.alias == alias)
+        .with_context(|| format!("unknown alias `{alias}`"))
+}
+
+/// Valid assets per coding agent id, e.g. `claude-code=3`; comma-joined
+fn tag_counts(assets: &[Asset]) -> String {
+    PROFILES
+        .iter()
+        .map(|profile| {
+            let count = assets
+                .iter()
+                .filter(|asset| asset.tags.iter().any(|tag| tag == profile.id))
+                .count();
+            format!("{}={count}", profile.id)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `text` with each control character shown as its `\u{..}` escape: text of a source must not
+/// drive the terminal or forge rows
+fn printable(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_unicode());
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+fn ignore_missing(result: io::Result<()>, path: &Path) -> Result<()> {
+    match result {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("cannot delete {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
