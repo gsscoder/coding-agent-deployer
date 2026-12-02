@@ -183,3 +183,7 @@ You do not tell `cadep` where the assets are. It scans the source:
 - Symbolic links and submodules are ignored
 
 `cadep` never deploys an invalid asset. Use `cadep repo show <alias>` to see each invalid asset and the reason.
+
+## License
+
+MIT © [koder0x](https://github.com/gsscoder)
