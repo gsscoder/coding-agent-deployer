@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,9 @@ pub struct RepoEntry {
 pub struct Target {
     pub path: String,
     pub records: Vec<Record>,
+    /// Patterns of the deploys with patterns, by alias
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picks: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -110,8 +114,12 @@ impl Config {
         serde_json::from_value(value).with_context(|| format!("cannot parse {}", path.display()))
     }
 
-    /// Removes the targets with no records, then writes the config atomically.
+    /// Removes the `picks` entries whose alias has no record in their target and the targets
+    /// with no records, then writes the config atomically.
     pub fn save(&mut self, path: &Path) -> Result<()> {
+        for Target { records, picks, .. } in &mut self.targets {
+            picks.retain(|alias, _| records.iter().any(|record| record.alias == *alias));
+        }
         self.targets.retain(|target| !target.records.is_empty());
         write_json(path, self)
     }
@@ -251,7 +259,8 @@ mod tests {
                             "coding_agent": "claude-code", "kind": "skill", "name": "review", "alias": "other",
                             "path": "skills/review", "commit": "9b8c7d6", "active": false
                         }
-                    ]
+                    ],
+                    "picks": { "other": ["review", "task-*"] }
                 }
             ]
         });
@@ -259,6 +268,7 @@ mod tests {
         assert_eq!(config.repos[0].git_ref.as_deref(), Some("main"));
         assert_eq!(config.repos[1].git_ref, None);
         assert_eq!(config.targets[0].records[1].kind, Kind::Skill);
+        assert_eq!(config.targets[0].picks["other"], ["review", "task-*"]);
         assert_eq!(serde_json::to_value(&config).unwrap(), original);
     }
 
@@ -302,10 +312,12 @@ mod tests {
         config.targets.push(Target {
             path: "/empty".to_string(),
             records: Vec::new(),
+            picks: BTreeMap::new(),
         });
         config.targets.push(Target {
             path: "/used".to_string(),
             records: vec![record("task-builder")],
+            picks: BTreeMap::new(),
         });
         config.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
@@ -315,6 +327,40 @@ mod tests {
         // the rename replaces an existing file
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn save_drops_picks_of_aliases_with_no_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cadep.json");
+        let mut config = Config::default();
+        let patterns = || vec!["task-*".to_string()];
+        config.targets.push(Target {
+            path: "/used".to_string(),
+            records: vec![record("task-builder")],
+            picks: BTreeMap::from([
+                ("cc-agents".to_string(), patterns()),
+                ("gone".to_string(), patterns()),
+            ]),
+        });
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.targets[0].picks,
+            BTreeMap::from([("cc-agents".to_string(), patterns())])
+        );
+    }
+
+    #[test]
+    fn config_without_picks_loads_and_saves_without_picks() {
+        let original = json!({
+            "version": 1,
+            "repos": [],
+            "targets": [{ "path": "/used", "records": [] }]
+        });
+        let config: Config = serde_json::from_value(original.clone()).unwrap();
+        assert!(config.targets[0].picks.is_empty());
+        assert_eq!(serde_json::to_value(&config).unwrap(), original);
     }
 
     #[cfg(unix)]

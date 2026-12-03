@@ -33,6 +33,10 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
     if writes_without_folder {
         return Err(target.missing_folder_error());
     }
+    let picks = target
+        .position_in(&config)
+        .map(|index| &config.targets[index].picks);
+    // hint per alias with new assets
     let mut new_assets = Vec::new();
     let aliases: BTreeSet<&str> = records.iter().map(|record| record.alias.as_str()).collect();
     for alias in aliases {
@@ -45,8 +49,21 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
         if failed {
             continue;
         }
+        let patterns = picks.and_then(|picks| picks.get(alias)).map(Vec::as_slice);
         match scan_of(&config, alias, &mut scans) {
-            Ok(scan) if has_new_assets(target, records, scan) => new_assets.push(alias.to_owned()),
+            Ok(scan) if has_new_assets(target, records, scan, patterns) => {
+                // a stored pattern that selects no asset anymore would fail the suggested deploy
+                let quoted: String = patterns
+                    .into_iter()
+                    .flatten()
+                    .filter(|pattern| selects(target, scan, pattern))
+                    .map(|pattern| format!(" '{pattern}'"))
+                    .collect();
+                new_assets.push(format!(
+                    "new assets in {alias}: run cadep deploy {alias} {}{quoted}",
+                    target.key
+                ));
+            }
             Ok(_) => {}
             Err(e) => report.warning(alias, format!("cannot check for new assets: {e:#}")),
         }
@@ -80,11 +97,8 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
         }
         index += 1;
     }
-    for alias in new_assets {
-        eprintln!(
-            "new assets in {alias}: run cadep deploy {alias} {}",
-            target.key
-        );
+    for hint in new_assets {
+        eprintln!("{hint}");
     }
     Ok(())
 }
@@ -198,12 +212,33 @@ fn apply(
     }
 }
 
+/// True when `pattern` matches an asset of `scan` tagged for a coding agent present in `target`
+fn selects(target: &TargetDir, scan: &Scan, pattern: &str) -> bool {
+    scan.assets.iter().any(|asset| {
+        asset.tags.iter().any(|tag| target.has_coding_agent(tag))
+            && target::matches_pattern(pattern, &asset.name)
+    })
+}
+
 /// True when `scan` has an asset tagged for a coding agent present in `target` that has no
-/// record there
-fn has_new_assets(target: &TargetDir, records: &[Record], scan: &Scan) -> bool {
+/// record there; with the `patterns` of a `picks` entry, only assets whose name matches one
+fn has_new_assets(
+    target: &TargetDir,
+    records: &[Record],
+    scan: &Scan,
+    patterns: Option<&[String]>,
+) -> bool {
+    let picked = |name: &str| {
+        patterns.is_none_or(|patterns| {
+            patterns
+                .iter()
+                .any(|pattern| target::matches_pattern(pattern, name))
+        })
+    };
     target.coding_agents.iter().any(|profile| {
         scan.assets.iter().any(|asset| {
             asset.tags.iter().any(|tag| tag == profile.id)
+                && picked(&asset.name)
                 && !records.iter().any(|record| {
                     record.coding_agent == profile.id
                         && record.kind == asset.kind

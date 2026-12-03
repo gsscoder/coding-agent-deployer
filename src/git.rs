@@ -29,6 +29,16 @@ pub fn expand_shorthand(url: &str) -> Result<String> {
     })
 }
 
+/// True when the URLs name the same repository: equal after removing one trailing `/`, then a
+/// `.git` suffix
+pub fn same_url(a: &str, b: &str) -> bool {
+    fn base(url: &str) -> &str {
+        let url = url.strip_suffix('/').unwrap_or(url);
+        url.strip_suffix(".git").unwrap_or(url)
+    }
+    base(a) == base(b)
+}
+
 /// Creates the bare cache repo with `gc.auto 0` (keeps old pinned commits) when it does not exist
 pub fn ensure_cache(cache: &Path) -> Result<()> {
     // HEAD, not the dir: a dir left by a failed init is not a cache
@@ -305,6 +315,21 @@ mod tests {
         ] {
             assert_eq!(expand_shorthand(url).expect("expand"), expected, "{url}");
         }
+    }
+
+    #[test]
+    fn same_url_ignores_a_trailing_slash_and_git_suffix() {
+        let expanded = expand_shorthand("o/r").expect("expand");
+        for url in [
+            "https://github.com/o/r",
+            "https://github.com/o/r/",
+            "https://github.com/o/r.git",
+        ] {
+            assert!(same_url(&expanded, url), "{url}");
+            assert!(same_url(url, &expanded), "{url}");
+        }
+        assert!(!same_url(&expanded, "https://github.com/o/other.git"));
+        assert!(!same_url(&expanded, "https://github.com/o/r2"));
     }
 
     #[test]

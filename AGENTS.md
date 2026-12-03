@@ -35,7 +35,7 @@ Coding agents: Claude Code only (`claude-code`). Platforms: Windows and Linux.
 - Backward compatibility is not required when changing existing features
 
 ## Memory
-The development documents are in the `memory-bank` dir — they primarily focus on specific feature implementation details
+The development documents are in the `memory-bank/` — they primarily focus on specific feature implementation details
 
 ## Output
 - Code: match the architectural and stylistic conventions of the existing codebase
@@ -66,13 +66,16 @@ The development documents are in the `memory-bank` dir — they primarily focus 
 
 ## Operational Rules
 - For complex requests, start by reading file `memory-bank/architecture.md` before analyzing any code
-- Read files in `memory-bank` only when required by the current task; scan filenames first and read file contents only if they are relevant to the task
+- If you're Claude Code, you may have specialized subagents available for many use cases — check `.claude/agents/` and delegate to a matching one when appropriate; otherwise, handle the work directly
+- Ignore files in `.agent-files/` — NEVER read or modify without an explicit request
+- Read files in `memory-bank/` only when required by the current task; scan filenames first and read file contents only if they are relevant to the task
 - Review/audit/report requests end at the report; fixing findings needs its own separate request — authorization never carries across turns
-- NEVER update this file
-- NEVER modify `*.md` files in `memory-bank` (at any depth in the dir tree) without an explicit request
-- NEVER commit changes to Git history without explicit authorization; do not suggest committing changes
+- NEVER update `AGENTS.md` without an explicit request
+- NEVER modify files in `memory-bank/` without an explicit request
+- NEVER initiate any codebase modifications without an explicit request
+- NEVER commit changes to Git history without explicit authorization
 - NEVER mention commit state (whether changes are committed, uncommitted, or pushed) unless I ask
- 
+
 ## Guardrails
 Where a request conflicts with a guardrail, follow the guardrail and say why.
  

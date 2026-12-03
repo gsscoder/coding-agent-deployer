@@ -25,28 +25,39 @@ pub fn add(alias: &str, url: &str, git_ref: Option<&str>) -> Result<ExitCode> {
         bail!("alias `{alias}` already exists");
     }
     let url = git::expand_shorthand(url)?;
-    if let Some(other) = config.repos.iter().find(|repo| repo.url == url) {
+    if let Some(other) = config
+        .repos
+        .iter()
+        .find(|repo| git::same_url(&repo.url, &url))
+    {
         bail!("url {url} is already registered as `{}`", other.alias);
     }
-    let Scan { commit, assets, .. } = fetch_scan(&url, git_ref)?;
-    let invalid = assets
-        .iter()
-        .filter(|asset| asset.invalid.is_some())
-        .count();
-    let summary = format!(
-        "added {alias} at {}: {} invalid={invalid}",
-        short(&commit),
-        tag_counts(&assets)
-    );
+    let scan = fetch_scan(&url, git_ref)?;
+    let message = added_message(alias, &scan);
     config.repos.push(RepoEntry {
         alias: alias.to_owned(),
         url,
         git_ref: git_ref.map(str::to_owned),
-        commit,
+        commit: scan.commit,
     });
     config.save(&path)?;
-    eprintln!("{summary}");
+    eprintln!("{message}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Message of a newly registered source: `added <alias> at <short commit>: <asset count per tag>
+/// invalid=<n>`
+pub fn added_message(alias: &str, scan: &Scan) -> String {
+    let invalid = scan
+        .assets
+        .iter()
+        .filter(|asset| asset.invalid.is_some())
+        .count();
+    format!(
+        "added {alias} at {}: {} invalid={invalid}",
+        short(&scan.commit),
+        tag_counts(&scan.assets)
+    )
 }
 
 /// Row per alias: alias, url, ref, short commit, asset count per tag
@@ -228,7 +239,7 @@ pub fn print_row(row: fmt::Arguments<'_>) -> Result<()> {
 }
 
 /// Fetches `git_ref` (remote HEAD when absent) and returns the scan of the fetched commit
-fn fetch_scan(url: &str, git_ref: Option<&str>) -> Result<Scan> {
+pub fn fetch_scan(url: &str, git_ref: Option<&str>) -> Result<Scan> {
     let cache = state::source_cache_path(url)?;
     git::ensure_cache(&cache)?;
     let commit = git::fetch(&cache, url, git_ref)?;

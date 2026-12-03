@@ -43,6 +43,10 @@ cadep repo add cc-agents owner/repo
 cadep deploy cc-agents .
 cadep list .
 
+#    or deploy only the assets whose names match, also from a source that is not registered yet
+#    (cadep registers it under the last part of the URL: here the alias is more-agents)
+cadep deploy owner/more-agents . 'review-*' 'bug-hunter'
+
 # 3. turn assets off and on during work
 cadep set-asset skill . off '*'
 cadep set-asset skill . on 'review-*'
@@ -58,6 +62,13 @@ cadep undeploy cc-agents .
 
 `cadep` never creates the `.claude` folder. Create it first. `cadep` creates `.claude/agents` and `.claude/skills` when it needs them.
 After each change, reload or restart the coding agent. `cadep` prints a reminder.
+
+`deploy` accepts an alias, a URL, `owner/repo`, or a local path:
+
+- The URL of a registered source uses its alias, also when you add or remove a trailing `/` or `.git`
+- A name that looks like an alias but is not registered is an error (`unknown alias`)
+- Any other source is registered under the last part of its URL, without `.git`, in lowercase. `cadep` saves it only when the deploy writes at least one asset, and then prints the same `added ...` line as `repo add`
+- When that name is not a valid alias, or another URL already uses it, `cadep` stops and asks you to run `cadep repo add <alias> <url>` with an alias of your choice
 
 ## Sample usage
 
@@ -104,12 +115,12 @@ cadep undeploy cc-agents .
 | `cadep repo fetch [<alias>]` | Fetch one source, or all sources. Projects do not change until you run `update` |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Projects do not change until you run `update` |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <alias> <target> [--force]` | Copy all assets of the source into the target. Run it again to add new assets; tracked assets do not change |
+| `cadep deploy <source> <target> [<pattern>...] [--force]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. `<source>` is an alias, or a URL or path that `cadep` registers on first use. Run it again to add new assets; tracked assets do not change |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing` |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
 | `cadep set-asset <kind> <target> <on\|off> <pattern>... [--force]` | Turn on or off the assets of one kind whose names match the patterns |
-| `cadep update <target> [--force]` | Move the tracked assets to the last fetched commit of their source. Assets that are gone from the source are removed, with a warning |
+| `cadep update <target> [--force]` | Move the tracked assets to the last fetched commit of their source. Assets that are gone from the source are removed, with a warning. New assets in the source are reported, not added; after a `deploy` with patterns, only new assets that match those patterns |
 
 `--force` overrides only two conflicts:
 
@@ -125,6 +136,13 @@ There is no `--dry-run`. You can always restore deployed files from their source
 - `*` matches any characters, also none; `?` matches exactly one character
 - More than one pattern: `cadep` uses all assets that match any of them
 - A pattern that matches no asset is an error
+
+`deploy` also takes patterns:
+
+- One pattern can match an agent and a skill with the same name; `deploy` copies both
+- A pattern that matches no asset, or only invalid assets, is an error. `deploy` still copies the assets of the other patterns
+- A pattern that matches only assets for a coding agent whose folder is not in the project stops `deploy` before any change
+- `deploy` without patterns copies all assets of the source, and `update` then reports all new assets again
 
 Always put patterns in quotes. Shells such as bash expand `*` and `?` against the files in the current directory before `cadep` sees them:
 

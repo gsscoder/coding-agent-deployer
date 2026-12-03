@@ -15,16 +15,16 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 | File | Layer | Owns |
 |---|---|---|
 | `src/main.rs` | CLI | `clap` derive types `Cli`, `Command`, `RepoCommand`, `Switch`; dispatch; top-level `error: …` print |
-| `src/state.rs` | Config | serde types `Config`, `RepoEntry`, `Target`, `Record`, `Scan`, `Asset`, `Kind`; env overrides and paths; `cache_key`, `target_key`; `write_json` (temp + rename); `short` |
-| `src/git.rs` | Source access | `expand_shorthand`, `ensure_cache`, `fetch`, `ensure_commit`, `list_tree` (`Tree`), `read_blob`; git-missing error |
+| `src/state.rs` | Config | serde types `Config`, `RepoEntry`, `Target` (with `picks`), `Record`, `Scan`, `Asset`, `Kind`; env overrides and paths; `cache_key`, `target_key`; `write_json` (temp + rename); `short` |
+| `src/git.rs` | Source access | `expand_shorthand`, `same_url`, `ensure_cache`, `fetch`, `ensure_commit`, `list_tree` (`Tree`), `read_blob`; git-missing error |
 | `src/agents.rs` | Coding agent profiles | `Profile`, static `PROFILES`; name pattern and `check_name`; `is_windows_reserved`; `Frontmatter` key scanner; Claude Code agent check |
 | `src/scan.rs` | Discovery | `scan(tree, read)`: skill roots, agent candidates, validation, tags, non-UTF-8 paths, duplicates, skill file path safety |
-| `src/repo.rs` | Commands | `repo add/list/show/fetch/set-ref/remove`; `scan_for(url, commit)`: scan cache hit or rescan |
+| `src/repo.rs` | Commands | `repo add/list/show/fetch/set-ref/remove`; `scan_for(url, commit)`: scan cache hit or rescan; pub `fetch_scan`: fetch and scan, also used by `deploy` for implicit registration; shared function for the `added …` summary of `repo add` and `deploy` |
 | `src/target.rs` | Target core | `TargetDir`, `Report`, `FileState`; target resolution, home refusal, header and summary; location, change detection, conflicts, guarded write and delete; `matches_pattern`; `source`, `subject` |
-| `src/deploy.rs` | Commands | `deploy`, `undeploy`, `list` |
+| `src/deploy.rs` | Commands | `deploy` (source resolution, implicit registration, pattern plan, `picks` upkeep), `undeploy`, `list`; pure pattern classification function |
 | `src/set_asset.rs` | Commands | `set-asset`: script plan, interactive `dialoguer::MultiSelect` list, pure `interactive_plan` |
-| `src/update.rs` | Commands | `update`: per-record `plan` → `Step`, `apply` → `Applied`, new-asset hint |
-| `tests/common/mod.rs` | Test fixture | local git repo with given files; also mounted as `git::fixture` for unit tests |
+| `src/update.rs` | Commands | `update`: per-record `plan` → `Step`, `apply` → `Applied`, new-asset hint (filtered by `picks`) |
+| `tests/common/mod.rs` | Test fixture | local git repo with given files; `Source::named` sets the repo dir name (derived alias); also mounted as `git::fixture` for unit tests |
 | `tests/cli.rs` | Integration tests | run the built binary against local bare repos |
 - Split rule (`plan.md`): split a file only past about 600 lines
 
@@ -40,7 +40,8 @@ main
  │                      └─ state
  └─ state (Kind), set_asset uses main::Switch
 ```
-- `deploy` and `update` get scans only through `repo::scan_for`
+- `deploy` and `update` get scans only through `repo::scan_for`; exception: `deploy` of a new source uses `repo::fetch_scan`
+- `deploy` also calls `git::expand_shorthand` and `git::same_url` for source resolution (edge not drawn)
 - `target` is the only module that writes or deletes files in a target
 - `git` and `state` know no command; `scan` is pure over `Tree` and a blob-read closure, so unit tests run it without git
 - `agents` holds all coding agent specifics; a new coding agent = a new `PROFILES` row and its agent check; the core does not change
@@ -48,7 +49,7 @@ main
 ## Persistent State
 - Paths (`state.rs`): `home_dir` (`CADEP_HOME_DIR` | `dirs::home_dir`), `config_path` (`CADEP_CONFIG_DIR` | `<home>/.config/.cadep`), `source_cache_path` and `scan_cache_path` (`CADEP_CACHE_DIR` | `<cache_dir>/cadep`, then `repos/<key>.git`, `repos/<key>.scan.json`)
 - `Config::load`: missing file = `Config::default()`; `version` checked on raw JSON before the schema, so an unknown version fails with a version error
-- `Config::save`: drops targets with no records, then `write_json`
+- `Config::save`: drops `picks` entries whose alias has no record in their target, drops targets with no records, then `write_json`
 - `write_json`: pretty JSON to `<path>.tmp`, then rename; creates the parent dir
 - `load_scan`: missing or unparsable file = `None` (stale); `scan_for` rescans when `commit` or `cadep_version` (`CARGO_PKG_VERSION`) differs
 - `target_key`: stored target path; strips `\\?\` and `\\?\UNC\`; `TargetDir::position_in` compares keys case-insensitively on Windows
@@ -56,11 +57,20 @@ main
 
 ## Data Flow
 ### Register and fetch (`repo.rs`)
-`expand_shorthand` → `ensure_cache` (`init --bare`, `gc.auto 0`) → `fetch` (`--depth 1`, ref or `HEAD`, `rev-parse FETCH_HEAD`) → `scan_for` → `list_tree` + `read_blob` → `scan::scan` → scan cache → config save last; `repo add` failure leaves the config unchanged; `repo set-ref` runs the same fetch and scan at the new ref, then sets `ref` and `commit` together; targets change only with `update`
+`expand_shorthand` → `ensure_cache` (`init --bare`, `gc.auto 0`) → `fetch` (`--depth 1`, ref or `HEAD`, `rev-parse FETCH_HEAD`) → `scan_for` → `list_tree` + `read_blob` → `scan::scan` → scan cache → config save last; `repo add` checks the URL against registered URLs with `git::same_url`; `repo add` failure leaves the config unchanged; `repo set-ref` runs the same fetch and scan at the new ref, then sets `ref` and `commit` together; targets change only with `update`
 ### Target command (`deploy`, `undeploy`, `list`, `set-asset`, `update`)
 1. `TargetDir::resolve` (canonical dir, not home, present coding agents) or `TargetDir::absent` (`undeploy` of a deleted dir); failure here prints only `error:` (no header, no summary)
 2. `TargetDir::run(body)`: header → `body(&mut Report)` → an `Err` from `body` is printed and counted as one error → `Report::finish`: reload hints for coding agents with changed files, summary line, exit code
 3. Inside `body`: per record, problems go to `Report::error` / `Report::warning` and processing continues; the config is saved after each successful asset operation
+### Deploy (`deploy.rs`)
+- Order: target resolution and header first; no coding agent folder stops before source resolution and any fetch
+- Source resolution, first match wins: registered alias → alias-like value that is not a local path: error, no `git` run → `expand_shorthand`, then `git::same_url` against `repos[].url`: that alias → new source
+- Registered source: `scan_for` at `repos[].commit`, no fetch
+- New source (implicit registration): derive and check the alias (config unchanged on error) → `repo::fetch_scan` at remote HEAD → `RepoEntry` pushed into `config.repos` just before the first `Config::save` → `added …` summary from the shared `repo` function after that save; a run that writes nothing leaves the config unchanged
+- Pattern plan: a pure classification function in `deploy.rs` maps (scan assets, present coding agent ids, patterns) to one case per pattern, all before any write: selected / only absent coding agent folders (`missing_folder_error`, stop before any change) / only invalid (counted error per asset) / no match (counted error); selection = union of selected matches
+- Selected assets go through the existing per-asset loop (`check_deploy`, `materialize`); no patterns = all assets
+- `Target.picks` change (decided from the alias state in the target before the loop) is saved with the first written record; `Config::save` removes entries left without records
+- `update::has_new_assets`: with a `picks` entry for the alias, only assets whose name matches its patterns; still compares against records of all aliases
 ### Asset files (`target.rs`)
 - `read_asset`: `ensure_cache` + `ensure_commit` (fetches a pinned commit absent from the cache) → `list_tree` → blobs → `AssetFiles::Agent(Blob)` | `AssetFiles::Skill(BTreeMap<relative path, Blob>)`
 - `inspect` → `detect`: byte compare per file; skill also walks the directory for extra files (`has_extra_file`); inactive record = no flags, no source access
@@ -85,6 +95,7 @@ main
 | No git command runs in a target | `git` functions take only a cache path (`git -C <cache>`) |
 
 ## Key Types
+- `Target` (`state.rs`): `path` (stored key), `records`, `picks` (alias → patterns of `deploy` with patterns; serde default empty, not serialized when empty)
 - `Record` (`state.rs`): key in a target = (`coding_agent`, `kind`, `name`); `alias`, `path` (source-relative), `commit`, `active`
 - `Asset` (`state.rs`): (`kind`, `name`) in a source; `tags` = coding agent ids; `invalid` = reason
 - `Profile` (`agents.rs`): `id`, `folder`, `agent_dir: Option` (`None` = coding agent without agents; `check_agent` then fails with `no agents in <id>`), `skill_dir`, private `agent_check`, `reload_hint`
@@ -102,7 +113,7 @@ main
 - Missing `git`: `git::run` maps `NotFound` to `git not found on PATH`
 
 ## Tests
-- Unit tests: `#[cfg(test)]` modules in `agents.rs`, `git.rs`, `scan.rs`, `set_asset.rs`, `state.rs`, `target.rs`
+- Unit tests: `#[cfg(test)]` modules in `agents.rs`, `deploy.rs`, `git.rs`, `scan.rs`, `set_asset.rs`, `state.rs`, `target.rs`
 - Integration tests: `tests/cli.rs` runs `env!("CARGO_BIN_EXE_cadep")`; each test sets `CADEP_CONFIG_DIR`, `CADEP_CACHE_DIR`, `CADEP_HOME_DIR` to temp dirs; sources are local repos from `tests/common/mod.rs`
 - Checks per change: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
 

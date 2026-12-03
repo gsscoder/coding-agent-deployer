@@ -1557,6 +1557,28 @@ fn repo_add_expands_the_shorthand_before_the_duplicate_url_check() {
 }
 
 #[test]
+fn repo_add_of_a_registered_url_without_git_suffix_fails() {
+    let env = Env::new();
+    // no fetch happens: the duplicate check fails first
+    let config = serde_json::json!({
+        "version": 1,
+        "repos": [{
+            "alias": "src", "url": "https://github.com/owner/repo.git", "commit": "0".repeat(40)
+        }]
+    });
+    write_config(&env, &config);
+
+    let added = env.run(&["repo", "add", "other", "https://github.com/owner/repo/"]);
+    assert_eq!(code(&added), 1);
+    assert!(
+        stderr(&added).contains("is already registered as `src`"),
+        "{}",
+        stderr(&added)
+    );
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
 fn repo_fetch_does_not_change_targets() {
     let env = Env::new();
     let (source, target) = deployed_target(&env);
@@ -1712,9 +1734,12 @@ fn repo_add_of_a_relative_local_path_stores_the_absolute_path() {
     let env = Env::new();
     let (source, _) = source_with_assets();
     let url = source.url();
-    // the temp dirs are siblings, so the source is at `../<name>` from the working dir
-    let name = Path::new(&url).file_name().expect("source dir name");
-    let relative = Path::new("..").join(name);
+    // the temp dirs are siblings, so the source is at `../<temp dir>/<name>` from the working dir
+    let repo = Path::new(&url);
+    let parent = repo.parent().and_then(Path::file_name);
+    let relative = Path::new("..")
+        .join(parent.expect("source temp dir name"))
+        .join(repo.file_name().expect("source dir name"));
     let work = tempfile::tempdir().expect("work dir");
 
     let added = env.run_in(work.path(), &["repo", "add", "src", path_str(&relative)]);
@@ -2168,4 +2193,687 @@ fn repo_set_ref_does_not_change_targets_until_update() {
     }
     assert_eq!(std::fs::read(&agent).expect("read agent"), AGENT_FOO_V2);
     assert_eq!(std::fs::read(&skill).expect("read skill"), skill_before);
+}
+
+// deploy with patterns (deploy-pick-plan.md, steps 4-7)
+// ASSUMPTION: a pick on an alias with a `picks` entry appends its new patterns after the stored
+// ones, so the update hint lists them in that order
+
+const AGENT_REVIEW_A: &[u8] = b"---\nname: review-a\ndescription: reviews a\n---\n";
+const SKILL_REVIEW_B: &[u8] = b"---\nname: review-b\ndescription: reviews b\n---\n";
+
+/// Commits agents `review-a` and `lint`, skills `review-b` and `lint`, and the invalid agent
+/// `broken`; returns the commit
+fn commit_pick_assets(source: &common::Source) -> String {
+    source.commit(
+        &[
+            ("agents/review-a.md", AGENT_REVIEW_A),
+            (
+                "agents/lint.md",
+                b"---\nname: lint\ndescription: lints code\n---\n",
+            ),
+            ("agents/broken.md", b"no frontmatter\n"),
+            ("skills/review-b/SKILL.md", SKILL_REVIEW_B),
+            (
+                "skills/lint/SKILL.md",
+                b"---\nname: lint\ndescription: lints docs\n---\n",
+            ),
+        ],
+        &[],
+    )
+}
+
+/// Source of `commit_pick_assets` registered as `src`
+fn pick_source(env: &Env) -> (common::Source, String) {
+    let source = common::Source::new();
+    let commit = commit_pick_assets(&source);
+    let added = env.run(&["repo", "add", "src", &source.url()]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    (source, commit)
+}
+
+/// `<kind> <name> <alias>` of each record of the first target
+fn record_keys(env: &Env) -> Vec<String> {
+    first_records(env)
+        .iter()
+        .map(|record| {
+            let field = |key: &str| record[key].as_str().expect("record field");
+            format!("{} {} {}", field("kind"), field("name"), field("alias"))
+        })
+        .collect()
+}
+
+/// `added <alias> at <short>: ...` line of the assets of `commit_pick_assets`
+fn added_line(alias: &str, commit: &str) -> String {
+    format!(
+        "added {alias} at {}: claude-code=4 invalid=1\n",
+        &commit[..7]
+    )
+}
+
+#[test]
+fn deploy_with_patterns_writes_only_the_matching_assets() {
+    // patterns only filter the scan: an asset that no pattern matches gets no file and no record
+    let env = Env::new();
+    let (_source, commit) = pick_source(&env);
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", "src", path_str(target.path()), "review-*"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(2, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    let claude = target.path().join(".claude");
+    assert_eq!(names(&claude.join("agents")), ["review-a.md"]);
+    assert_eq!(names(&claude.join("skills")), ["review-b"]);
+    assert_eq!(
+        std::fs::read(claude.join("agents").join("review-a.md")).expect("read agent"),
+        AGENT_REVIEW_A
+    );
+    let record = |kind: &str, name: &str, path: &str| {
+        serde_json::json!({
+            "coding_agent": "claude-code", "kind": kind, "name": name, "alias": "src",
+            "path": path, "commit": commit, "active": true
+        })
+    };
+    assert_eq!(
+        env.config_json()["targets"],
+        serde_json::json!([{
+            "path": target_key(target.path()),
+            "records": [
+                record("agent", "review-a", "agents/review-a.md"),
+                record("skill", "review-b", "skills/review-b"),
+            ],
+            "picks": { "src": ["review-*"] }
+        }])
+    );
+}
+
+#[test]
+fn deploy_with_a_pattern_selects_an_agent_and_a_skill_of_the_same_name() {
+    // kind is not given on deploy, so one name selects both kinds
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", "src", path_str(target.path()), "lint"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    let claude = target.path().join(".claude");
+    assert_eq!(names(&claude.join("agents")), ["lint.md"]);
+    assert_eq!(names(&claude.join("skills")), ["lint"]);
+    assert_eq!(record_keys(&env), ["agent lint src", "skill lint src"]);
+}
+
+#[test]
+fn deploy_with_a_pattern_that_matches_nothing_fails_but_the_other_patterns_still_write() {
+    // one bad pattern is a counted error, not a stop; it is not stored in `picks`
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", "src", path_str(target.path()), "nope", "review-a"]);
+    assert_eq!(code(&deployed), 1);
+    assert!(
+        stderr(&deployed).contains("error: nope: no asset matches\n")
+            && stderr(&deployed).contains(&summary(1, 0, 1)),
+        "{}",
+        stderr(&deployed)
+    );
+    let claude = target.path().join(".claude");
+    assert_eq!(names(&claude), ["agents"]);
+    assert_eq!(names(&claude.join("agents")), ["review-a.md"]);
+    assert_eq!(record_keys(&env), ["agent review-a src"]);
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "src": ["review-a"] })
+    );
+}
+
+#[test]
+fn deploy_with_a_pattern_that_matches_only_an_invalid_asset_shows_the_reason() {
+    // an invalid asset is never delivered; the user learns why the pattern selected nothing
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+    let config = env.config_json();
+
+    let deployed = env.run(&["deploy", "src", path_str(target.path()), "brok*"]);
+    assert_eq!(code(&deployed), 1);
+    assert!(
+        stderr(&deployed).contains("error: brok*: broken is invalid: no frontmatter\n")
+            && stderr(&deployed).contains(&summary(0, 0, 1)),
+        "{}",
+        stderr(&deployed)
+    );
+    assert!(names(&target.path().join(".claude")).is_empty());
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn deploy_from_an_unregistered_url_registers_the_alias_of_its_last_part() {
+    // each record reaches its URL through an alias, so a new source is registered implicitly
+    let env = Env::new();
+    let source = common::Source::named("review-src");
+    let commit = commit_pick_assets(&source);
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", &source.url(), path_str(target.path()), "review-*"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    let header = format!(
+        "cadep · {} · coding agents: claude-code\n",
+        target_key(target.path())
+    );
+    let err = stderr(&deployed);
+    assert!(
+        err.starts_with(&header)
+            && err.contains(&added_line("review-src", &commit))
+            && err.ends_with(&summary(2, 0, 0)),
+        "{err}"
+    );
+    let config = env.config_json();
+    assert_eq!(
+        config["repos"],
+        serde_json::json!([{ "alias": "review-src", "url": source.url(), "commit": commit }])
+    );
+    assert_eq!(
+        record_keys(&env),
+        ["agent review-a review-src", "skill review-b review-src"]
+    );
+    for record in first_records(&env) {
+        assert_eq!(record["commit"], commit.as_str());
+    }
+    assert_eq!(
+        config["targets"][0]["picks"],
+        serde_json::json!({ "review-src": ["review-*"] })
+    );
+}
+
+#[test]
+fn deploy_from_another_form_of_a_registered_url_uses_its_alias_and_pinned_commit() {
+    // `same_url` ignores a trailing `/` and a `.git` suffix; a registered source is not fetched
+    let mut forms: Vec<fn(&str) -> String> = vec![|url| format!("{url}.git")];
+    // a local path on Windows ends with `\`, which `same_url` keeps
+    if cfg!(unix) {
+        forms.push(|url| format!("{url}/"));
+    }
+    for form in forms {
+        let env = Env::new();
+        let source = common::Source::new();
+        let pinned = commit_pick_assets(&source);
+        let url = source.url();
+        assert_eq!(code(&env.run(&["repo", "add", "mine", &url])), 0);
+        source.commit(
+            &[(
+                "agents/review-a.md",
+                b"---\nname: review-a\ndescription: v2\n---\n",
+            )],
+            &[],
+        );
+        let repos = env.config_json()["repos"].clone();
+        let target = claude_target();
+
+        let deployed = env.run(&["deploy", &form(&url), path_str(target.path()), "review-a"]);
+        assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+        assert!(
+            !stderr(&deployed).contains("added "),
+            "{}",
+            stderr(&deployed)
+        );
+        assert_eq!(env.config_json()["repos"], repos);
+        assert_eq!(record_keys(&env), ["agent review-a mine"]);
+        assert_eq!(first_records(&env)[0]["commit"], pinned.as_str());
+        let agent = target
+            .path()
+            .join(".claude")
+            .join("agents")
+            .join("review-a.md");
+        assert_eq!(std::fs::read(agent).expect("read agent"), AGENT_REVIEW_A);
+    }
+}
+
+#[test]
+fn deploy_from_an_unregistered_alias_like_value_changes_neither_config_nor_cache() {
+    // a value shaped like an alias is a typo of an alias, not a URL: git does not run
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+    let config_path = env.config.path().join("cadep.json");
+    let config = std::fs::read(&config_path).expect("read config");
+    let cache = names(&env.cache.path().join("repos"));
+
+    let deployed = env.run(&["deploy", "review-src", path_str(target.path()), "review-*"]);
+    assert_stopped(&deployed, "unknown alias review-src");
+    assert_eq!(std::fs::read(&config_path).expect("read config"), config);
+    assert_eq!(names(&env.cache.path().join("repos")), cache);
+    assert!(names(&target.path().join(".claude")).is_empty());
+}
+
+#[test]
+fn deploy_from_a_relative_path_shaped_like_an_alias_registers_it() {
+    // an existing local path is a source even when its text matches the alias pattern
+    let env = Env::new();
+    let source = common::Source::named("review-src");
+    let commit = commit_pick_assets(&source);
+    let url = source.url();
+    let parent = Path::new(&url).parent().expect("source temp dir");
+    let target = claude_target();
+
+    let deployed = env.run_in(
+        parent,
+        &["deploy", "review-src", path_str(target.path()), "review-a"],
+    );
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&added_line("review-src", &commit)),
+        "{}",
+        stderr(&deployed)
+    );
+    let config = env.config_json();
+    assert_eq!(config["repos"][0]["alias"], "review-src");
+    let stored = config["repos"][0]["url"].as_str().expect("stored url");
+    let canonical = |path: &str| std::fs::canonicalize(path).expect("canonical path");
+    assert_eq!(canonical(stored), canonical(&url));
+    assert_eq!(record_keys(&env), ["agent review-a review-src"]);
+}
+
+#[test]
+fn deploy_from_a_url_with_an_invalid_derived_alias_fails_with_the_repo_add_hint() {
+    // the user can still register the source under an alias of their choice
+    let env = Env::new();
+    let source = common::Source::named("Bad_Name");
+    commit_pick_assets(&source);
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", &source.url(), path_str(target.path()), "review-*"]);
+    assert_eq!(code(&deployed), 1);
+    let error = format!(
+        "error: cannot register {} as bad_name: invalid alias: does not match \
+         ^[a-z0-9]+(-[a-z0-9]+)*$; run cadep repo add <alias> ",
+        source.url()
+    );
+    assert!(stderr(&deployed).contains(&error), "{}", stderr(&deployed));
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+    assert!(names(&target.path().join(".claude")).is_empty());
+}
+
+#[test]
+fn deploy_from_a_url_whose_derived_alias_is_in_use_fails_with_the_repo_add_hint() {
+    // two sources with the same last URL part must not share one alias
+    let env = Env::new();
+    let first = common::Source::named("review-src");
+    commit_pick_assets(&first);
+    assert_eq!(
+        code(&env.run(&["repo", "add", "review-src", &first.url()])),
+        0
+    );
+    let second = common::Source::named("review-src");
+    commit_pick_assets(&second);
+    let target = claude_target();
+    let config_path = env.config.path().join("cadep.json");
+    let config = std::fs::read(&config_path).expect("read config");
+
+    let deployed = env.run(&["deploy", &second.url(), path_str(target.path()), "review-*"]);
+    assert_eq!(code(&deployed), 1);
+    let error = format!(
+        "error: cannot register {} as review-src: alias already used by {}; \
+         run cadep repo add <alias> ",
+        second.url(),
+        first.url()
+    );
+    assert!(stderr(&deployed).contains(&error), "{}", stderr(&deployed));
+    assert_eq!(std::fs::read(&config_path).expect("read config"), config);
+    assert!(names(&target.path().join(".claude")).is_empty());
+}
+
+#[test]
+fn deploy_from_a_url_without_a_repository_name_fails_before_git_runs() {
+    // an empty last URL part gives no alias; user decision: reject, do not guess one
+    let env = Env::new();
+    let source = common::Source::new();
+    commit_pick_assets(&source);
+    let target = claude_target();
+    let dir = std::env::current_dir().expect("current dir");
+
+    for url in [
+        format!("{}{}", source.url(), std::path::MAIN_SEPARATOR),
+        "https://host.invalid/o/r/".to_owned(),
+    ] {
+        // git refuses the https protocol before any network access, should the check come late
+        let deployed = env
+            .command(&dir, &["deploy", &url, path_str(target.path()), "review-*"])
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .expect("run cadep");
+        assert_eq!(code(&deployed), 1, "{url}");
+        assert!(
+            stderr(&deployed).contains("error: cannot register ")
+                && stderr(&deployed)
+                    .contains(": no repository name in the URL; run cadep repo add <alias> "),
+            "{}",
+            stderr(&deployed)
+        );
+        assert_eq!(env.config_json(), serde_json::Value::Null);
+        assert!(names(env.cache.path()).is_empty(), "{url}");
+    }
+}
+
+#[test]
+fn deploy_from_an_unregistered_url_registers_it_only_when_a_record_is_written() {
+    // a run that writes nothing leaves the config unchanged; `--force` replaces untracked files
+    let env = Env::new();
+    let source = common::Source::named("review-src");
+    let commit = commit_pick_assets(&source);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    let claude = target.path().join(".claude");
+    let agent = claude.join("agents").join("review-a.md");
+    let skill = claude.join("skills").join("review-b");
+    std::fs::create_dir(claude.join("agents")).expect("create agents dir");
+    std::fs::create_dir_all(&skill).expect("create skill dir");
+    std::fs::write(&agent, b"mine\n").expect("write untracked agent");
+    std::fs::write(skill.join("SKILL.md"), b"mine\n").expect("write untracked skill");
+    let url = source.url();
+
+    let blocked = env.run(&["deploy", &url, dir, "review-*"]);
+    assert_eq!(code(&blocked), 1);
+    let err = stderr(&blocked);
+    assert!(
+        err.contains("error: claude-code agent review-a: untracked file conflict")
+            && err.contains("error: claude-code skill review-b: untracked file conflict")
+            && err.contains(&summary(0, 0, 2))
+            && !err.contains("added "),
+        "{err}"
+    );
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+    assert_eq!(std::fs::read(&agent).expect("read agent"), b"mine\n");
+
+    let forced = env.run(&["deploy", &url, dir, "review-*", "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
+    assert!(
+        stderr(&forced).contains(&added_line("review-src", &commit))
+            && stderr(&forced).contains(&summary(2, 0, 0)),
+        "{}",
+        stderr(&forced)
+    );
+    assert_eq!(std::fs::read(&agent).expect("read agent"), AGENT_REVIEW_A);
+    assert_eq!(names(&skill), ["SKILL.md"]);
+    assert_eq!(
+        std::fs::read(skill.join("SKILL.md")).expect("read skill"),
+        SKILL_REVIEW_B
+    );
+    assert_eq!(env.config_json()["repos"][0]["alias"], "review-src");
+    assert_eq!(
+        record_keys(&env),
+        ["agent review-a review-src", "skill review-b review-src"]
+    );
+}
+
+#[test]
+fn deploy_from_an_unregistered_url_to_a_target_without_coding_agent_folder_does_not_fetch() {
+    // the folder check comes before any fetch, so a wrong target costs no network
+    let env = Env::new();
+    let source = common::Source::named("review-src");
+    commit_pick_assets(&source);
+    let target = tempfile::tempdir().expect("target dir");
+
+    let deployed = env.run(&["deploy", &source.url(), path_str(target.path()), "review-*"]);
+    let missing = format!("no coding agent folder in {}", target_key(target.path()));
+    assert_stopped(&deployed, &missing);
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+    assert!(names(env.cache.path()).is_empty());
+    assert!(names(target.path()).is_empty());
+}
+
+#[test]
+fn update_with_a_pick_suggests_only_new_assets_that_match_its_patterns() {
+    // the user picked a subset; a hint for every new upstream asset would be noise
+    let env = Env::new();
+    let (source, _) = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(code(&env.run(&["deploy", "src", dir, "review-*"])), 0);
+    assert_eq!(
+        code(&env.run(&["deploy", "src", dir, "lint", "review-*"])),
+        0
+    );
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "src": ["review-*", "lint"] })
+    );
+    source.commit(
+        &[(
+            "agents/other.md",
+            b"---\nname: other\ndescription: does other\n---\n",
+        )],
+        &[],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert!(
+        !stderr(&updated).contains("new assets"),
+        "{}",
+        stderr(&updated)
+    );
+
+    source.commit(
+        &[(
+            "agents/review-c.md",
+            b"---\nname: review-c\ndescription: reviews c\n---\n",
+        )],
+        &[],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let suggestion = format!(
+        "new assets in src: run cadep deploy src {} 'review-*' 'lint'\n",
+        target_key(target.path())
+    );
+    assert!(
+        stderr(&updated).contains(&suggestion),
+        "{}",
+        stderr(&updated)
+    );
+}
+
+#[test]
+fn deploy_without_patterns_removes_the_pick_and_the_hint_loses_its_patterns() {
+    // a full deploy means the user wants every asset, so every new asset is hinted again
+    let env = Env::new();
+    let (source, _) = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(code(&env.run(&["deploy", "src", dir, "review-a"])), 0);
+
+    let deployed = env.run(&["deploy", "src", dir]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert_eq!(env.config_json()["targets"][0].get("picks"), None);
+
+    source.commit(
+        &[(
+            "agents/other.md",
+            b"---\nname: other\ndescription: does other\n---\n",
+        )],
+        &[],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let suggestion = format!(
+        "new assets in src: run cadep deploy src {}\n",
+        target_key(target.path())
+    );
+    assert!(
+        stderr(&updated).contains(&suggestion),
+        "{}",
+        stderr(&updated)
+    );
+}
+
+#[test]
+fn deploy_with_patterns_after_a_full_deploy_adds_no_pick() {
+    // records without an entry come from a full deploy; a later pick must not narrow its hint
+    let env = Env::new();
+    let (source, _) = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(code(&env.run(&["deploy", "src", dir])), 0);
+    source.commit(
+        &[
+            (
+                "agents/review-c.md",
+                b"---\nname: review-c\ndescription: reviews c\n---\n",
+            ),
+            (
+                "agents/other.md",
+                b"---\nname: other\ndescription: does other\n---\n",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+
+    let deployed = env.run(&["deploy", "src", dir, "review-c"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert_eq!(
+        names(&target.path().join(".claude").join("agents")),
+        ["lint.md", "review-a.md", "review-c.md"]
+    );
+    assert_eq!(env.config_json()["targets"][0].get("picks"), None);
+}
+
+#[test]
+fn undeploy_removes_the_pick_of_that_alias_only() {
+    // a pick without records of its alias is stale and must not drive a later hint
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let _other = deploy_source(&env, "other");
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(code(&env.run(&["deploy", "src", dir, "review-a"])), 0);
+    assert_eq!(code(&env.run(&["deploy", "other", dir, "foo"])), 0);
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "src": ["review-a"], "other": ["foo"] })
+    );
+
+    let undeployed = env.run(&["undeploy", "src", dir]);
+    assert_eq!(code(&undeployed), 0, "{}", stderr(&undeployed));
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "other": ["foo"] })
+    );
+    assert_eq!(record_keys(&env), ["agent foo other"]);
+}
+
+#[test]
+fn deploy_with_patterns_skips_a_tracked_asset_that_is_off() {
+    // picked assets are normal records: a pick does not turn on what the user turned off
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(code(&env.run(&["deploy", "src", dir, "review-*"])), 0);
+    assert_eq!(
+        code(&set_asset(&env, &target, "agent", &["off", "review-a"])),
+        0
+    );
+    let records = first_records(&env);
+
+    let deployed = env.run(&["deploy", "src", dir, "review-*"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(0, 2, 0)) && !stderr(&deployed).contains(RELOAD_HINT),
+        "{}",
+        stderr(&deployed)
+    );
+    let agent = target
+        .path()
+        .join(".claude")
+        .join("agents")
+        .join("review-a.md");
+    assert!(!agent.exists());
+    assert!(!active(&env, "review-a"));
+    assert_eq!(first_records(&env), records);
+}
+
+#[test]
+fn deploy_without_patterns_that_writes_nothing_still_removes_the_pick() {
+    // the pick goes with the full deploy, not with a write: all assets can be tracked already
+    let env = Env::new();
+    let (source, _) = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(
+        code(&env.run(&["deploy", "src", dir, "review-*", "lint"])),
+        0
+    );
+
+    let deployed = env.run(&["deploy", "src", dir]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(0, 4, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(env.config_json()["targets"][0].get("picks"), None);
+
+    source.commit(
+        &[(
+            "agents/other.md",
+            b"---\nname: other\ndescription: does other\n---\n",
+        )],
+        &[],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let suggestion = format!(
+        "new assets in src: run cadep deploy src {}\n",
+        target_key(target.path())
+    );
+    assert!(
+        stderr(&updated).contains(&suggestion),
+        "{}",
+        stderr(&updated)
+    );
+}
+
+#[test]
+fn update_hint_leaves_out_stored_patterns_that_select_no_asset_anymore() {
+    // the suggested deploy must not fail on a pattern whose assets are gone upstream
+    let env = Env::new();
+    let (source, _) = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(
+        code(&env.run(&["deploy", "src", dir, "review-*", "lint"])),
+        0
+    );
+    source.commit(
+        &[(
+            "agents/review-c.md",
+            b"---\nname: review-c\ndescription: reviews c\n---\n",
+        )],
+        &["agents/lint.md", "skills/lint/SKILL.md"],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let suggestion = format!(
+        "new assets in src: run cadep deploy src {} 'review-*'\n",
+        target_key(target.path())
+    );
+    assert!(
+        stderr(&updated).contains(&suggestion),
+        "{}",
+        stderr(&updated)
+    );
+    let deployed = env.run(&["deploy", "src", dir, "review-*"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
 }

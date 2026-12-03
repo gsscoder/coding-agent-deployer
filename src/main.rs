@@ -29,10 +29,12 @@ enum Command {
     /// Manage registered sources
     #[command(subcommand)]
     Repo(RepoCommand),
-    /// Deploy all assets of a source into a target
+    /// Deploy assets of a source (alias, URL, owner/repo, or path) into a target: all, or those
+    /// that match the patterns (quote the patterns); a source that is not registered is registered
     Deploy {
-        alias: String,
+        source: String,
         target: PathBuf,
+        patterns: Vec<String>,
         /// Override changed-file and untracked-file conflicts
         #[arg(long)]
         force: bool,
@@ -138,10 +140,11 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Repo(RepoCommand::SetRef { alias, git_ref }) => repo::set_ref(&alias, &git_ref),
         Command::Repo(RepoCommand::Remove { alias }) => repo::remove(&alias),
         Command::Deploy {
-            alias,
+            source,
             target,
+            patterns,
             force,
-        } => deploy::deploy(&alias, &target, force),
+        } => deploy::deploy(&source, &target, &patterns, force),
         Command::Undeploy {
             alias,
             target,

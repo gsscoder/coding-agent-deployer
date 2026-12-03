@@ -1,6 +1,7 @@
 //! Local git source repos for tests: a non-bare work repo in a temp dir; its path is the source URL
 
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 use tempfile::TempDir;
@@ -15,15 +16,25 @@ pub fn isolate_git(command: &mut Command) -> &mut Command {
 }
 
 pub struct Source {
-    dir: TempDir,
+    /// Owns the temp dir: the repo is deleted when the source is dropped
+    _root: TempDir,
+    repo: PathBuf,
 }
 
 impl Source {
-    /// Empty repo; local config keeps committed bytes and modes exactly as the test gives them
+    /// Empty repo at `<temp dir>/source`
     pub fn new() -> Self {
-        let source = Self {
-            dir: TempDir::new().expect("create source temp dir"),
-        };
+        Self::named("source")
+    }
+
+    /// Empty repo at `<temp dir>/<name>`: `cadep` derives an alias from the last part of a URL,
+    /// so `name` gives the alias; local config keeps committed bytes and modes exactly as the
+    /// test gives them
+    pub fn named(name: &str) -> Self {
+        let root = TempDir::new().expect("create source temp dir");
+        let repo = root.path().join(name);
+        fs::create_dir(&repo).expect("create source dir");
+        let source = Self { _root: root, repo };
         source.git(&["init", "-q"]);
         for (key, value) in [
             ("user.name", "cadep test"),
@@ -38,20 +49,20 @@ impl Source {
     }
 
     pub fn url(&self) -> String {
-        self.dir.path().to_string_lossy().into_owned()
+        self.repo.to_string_lossy().into_owned()
     }
 
     /// Writes `files` (path, bytes), deletes `removed`, commits all changes, returns the full SHA
     pub fn commit(&self, files: &[(&str, &[u8])], removed: &[&str]) -> String {
         for (path, bytes) in files {
-            let file = self.dir.path().join(path);
+            let file = self.repo.join(path);
             if let Some(parent) = file.parent() {
                 fs::create_dir_all(parent).expect("create source dir");
             }
             fs::write(&file, bytes).expect("write source file");
         }
         for path in removed {
-            fs::remove_file(self.dir.path().join(path)).expect("remove source file");
+            fs::remove_file(self.repo.join(path)).expect("remove source file");
         }
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", "fixture"]);
@@ -63,7 +74,7 @@ impl Source {
         let mut command = Command::new("git");
         let output = isolate_git(&mut command)
             .arg("-C")
-            .arg(self.dir.path())
+            .arg(&self.repo)
             .args(args)
             .output()
             .expect("run git");

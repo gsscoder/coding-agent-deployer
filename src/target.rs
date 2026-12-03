@@ -112,14 +112,20 @@ impl TargetDir {
 
     /// Records of this target in `config`; adds the target entry when absent
     pub fn records_mut<'a>(&self, config: &'a mut Config) -> &'a mut Vec<Record> {
+        &mut self.entry_mut(config).records
+    }
+
+    /// Entry of this target in `config`; added when absent
+    pub fn entry_mut<'a>(&self, config: &'a mut Config) -> &'a mut Target {
         let index = self.position_in(config).unwrap_or_else(|| {
             config.targets.push(Target {
                 path: self.key.clone(),
                 records: Vec::new(),
+                picks: BTreeMap::new(),
             });
             config.targets.len() - 1
         });
-        &mut config.targets[index].records
+        &mut config.targets[index]
     }
 
     /// Location of `record` in this target, from its coding agent profile, kind, and name:
