@@ -118,14 +118,54 @@ fn repo_add_then_list_shows_alias_and_counts() {
     let (source, commit) = source_with_assets();
     let added = env.run(&["repo", "add", "src", &source.url()]);
     assert_eq!(code(&added), 0, "{}", stderr(&added));
-    let summary = format!("added src at {}: claude-code=2 invalid=1", &commit[..7]);
+    let summary = format!(
+        "added src at {}: skills=1 claude-code=1 invalid=1",
+        &commit[..7]
+    );
     assert!(stderr(&added).contains(&summary), "{}", stderr(&added));
     assert_eq!(env.config_json()["repos"][0]["commit"], commit.as_str());
 
     let listed = env.run(&["repo", "list"]);
     assert_eq!(code(&listed), 0, "{}", stderr(&listed));
     let row = format!(
-        "src\t{}\tHEAD\t{}\tclaude-code=2\n",
+        "src\t{}\tHEAD\t{}\tskills=1 claude-code=1\n",
+        source.url(),
+        &commit[..7]
+    );
+    assert_eq!(stdout(&listed), row);
+}
+
+#[test]
+fn repo_add_then_list_of_a_skills_only_source_shows_zero_agents() {
+    // the skills count stays separate: a source without agents shows `claude-code=0`
+    let env = Env::new();
+    let source = common::Source::new();
+    let commit = source.commit(
+        &[
+            (
+                "skills/one/SKILL.md",
+                b"---\nname: one\ndescription: does one\n---\n",
+            ),
+            (
+                "skills/two/SKILL.md",
+                b"---\nname: two\ndescription: does two\n---\n",
+            ),
+            ("skills/bad/SKILL.md", b"no frontmatter\n"),
+        ],
+        &[],
+    );
+    let added = env.run(&["repo", "add", "src", &source.url()]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let summary = format!(
+        "added src at {}: skills=2 claude-code=0 invalid=1",
+        &commit[..7]
+    );
+    assert!(stderr(&added).contains(&summary), "{}", stderr(&added));
+
+    let listed = env.run(&["repo", "list"]);
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let row = format!(
+        "src\t{}\tHEAD\t{}\tskills=2 claude-code=0\n",
         source.url(),
         &commit[..7]
     );
@@ -181,7 +221,7 @@ fn repo_show_lists_valid_and_invalid_assets() {
         stdout(&shown),
         "agent\tbad\tinvalid\tagents/bad.md\tno frontmatter\n\
          agent\tfoo\tclaude-code\tagents/foo.md\n\
-         skill\tbar\tclaude-code\tskills/bar\n"
+         skill\tbar\t\tskills/bar\n"
     );
     assert_eq!(code(&env.run(&["repo", "show", "nope"])), 1);
 }
@@ -1526,7 +1566,7 @@ fn repo_add_with_a_branch_ref_stores_and_lists_it() {
     assert_eq!(
         stdout(&listed),
         format!(
-            "src\t{}\tstable\t{}\tclaude-code=2\n",
+            "src\t{}\tstable\t{}\tskills=1 claude-code=1\n",
             source.url(),
             &branch_commit[..7]
         )
@@ -1970,7 +2010,7 @@ fn version_flag_prints_the_package_version() {
         assert_eq!(code(&printed), 0, "{}", stderr(&printed));
         assert_eq!(
             stdout(&printed),
-            format!("cadep {}\n", env!("CARGO_PKG_VERSION"))
+            format!("v{}\n", env!("CARGO_PKG_VERSION"))
         );
     }
 }
@@ -2246,7 +2286,7 @@ fn record_keys(env: &Env) -> Vec<String> {
 /// `added <alias> at <short>: ...` line of the assets of `commit_pick_assets`
 fn added_line(alias: &str, commit: &str) -> String {
     format!(
-        "added {alias} at {}: claude-code=4 invalid=1\n",
+        "added {alias} at {}: skills=2 claude-code=2 invalid=1\n",
         &commit[..7]
     )
 }

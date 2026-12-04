@@ -1,6 +1,6 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-0.1.3-blue)
+![version](https://img.shields.io/badge/version-0.1.4-blue)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
@@ -110,7 +110,7 @@ cadep undeploy cc-agents .
 | Command | What it does |
 |---|---|
 | `cadep repo add <alias> <url> [--ref <ref>]` | Register a source, fetch it, and scan it. Without `--ref`, `cadep` uses the remote HEAD |
-| `cadep repo list` | List the registered sources: alias, URL, ref, commit, asset count |
+| `cadep repo list` | List the registered sources: alias, URL, ref, commit, skill count and agent count per coding agent |
 | `cadep repo show <alias>` | List the assets of a source; invalid assets show the reason |
 | `cadep repo fetch [<alias>]` | Fetch one source, or all sources. Projects do not change until you run `update` |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Projects do not change until you run `update` |

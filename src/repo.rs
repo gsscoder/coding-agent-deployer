@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::iter;
 use std::mem;
 use std::path::Path;
 use std::process::ExitCode;
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::agents::{PROFILES, matches_name_pattern};
 use crate::git;
 use crate::scan;
-use crate::state::{self, Asset, Config, RepoEntry, Scan, short};
+use crate::state::{self, Asset, Config, Kind, RepoEntry, Scan, short};
 
 const CADEP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -45,8 +46,8 @@ pub fn add(alias: &str, url: &str, git_ref: Option<&str>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Message of a newly registered source: `added <alias> at <short commit>: <asset count per tag>
-/// invalid=<n>`
+/// Message of a newly registered source: `added <alias> at <short commit>: skills=<n> <coding agent
+/// id>=<n> invalid=<n>`
 pub fn added_message(alias: &str, scan: &Scan) -> String {
     let invalid = scan
         .assets
@@ -56,11 +57,11 @@ pub fn added_message(alias: &str, scan: &Scan) -> String {
     format!(
         "added {alias} at {}: {} invalid={invalid}",
         short(&scan.commit),
-        tag_counts(&scan.assets)
+        valid_counts(&scan.assets)
     )
 }
 
-/// Row per alias: alias, url, ref, short commit, asset count per tag
+/// Row per alias: alias, url, ref, short commit, valid skill count and agent count per coding agent
 pub fn list() -> Result<ExitCode> {
     let config = Config::load(&state::config_path()?)?;
     if config.repos.is_empty() {
@@ -70,7 +71,7 @@ pub fn list() -> Result<ExitCode> {
     let mut code = ExitCode::SUCCESS;
     for repo in &config.repos {
         let counts = match scan_for(&repo.url, &repo.commit) {
-            Ok(scan) => tag_counts(&scan.assets),
+            Ok(scan) => valid_counts(&scan.assets),
             Err(e) => {
                 eprintln!("error: {}: {e:#}", repo.alias);
                 code = ExitCode::FAILURE;
@@ -88,7 +89,8 @@ pub fn list() -> Result<ExitCode> {
     Ok(code)
 }
 
-/// Row per asset: kind, name, tags, path; invalid asset: kind, name, `invalid`, path, reason
+/// Row per asset: kind, name, tags, path; tags are empty for a skill, which does not depend on a
+/// coding agent; invalid asset: kind, name, `invalid`, path, reason
 pub fn show(alias: &str) -> Result<ExitCode> {
     let config = Config::load(&state::config_path()?)?;
     let repo = &config.repos[alias_index(&config, alias)?];
@@ -98,7 +100,10 @@ pub fn show(alias: &str) -> Result<ExitCode> {
             None => print_row(format_args!(
                 "{kind}\t{}\t{}\t{}",
                 printable(&asset.name),
-                asset.tags.join(","),
+                match kind {
+                    Kind::Agent => asset.tags.join(","),
+                    Kind::Skill => String::new(),
+                },
                 printable(&asset.path)
             ))?,
             Some(reason) => print_row(format_args!(
@@ -264,19 +269,26 @@ fn deployed_in<'a>(config: &'a Config, alias: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Valid assets per coding agent id, e.g. `claude-code=3`; comma-joined
-fn tag_counts(assets: &[Asset]) -> String {
-    PROFILES
+/// Valid skills, then valid agents per coding agent id; space-joined, e.g. `skills=40 claude-code=3`.
+/// Skills do not depend on a coding agent: the scan tags each valid skill with every id, so the
+/// tags cannot count them
+fn valid_counts(assets: &[Asset]) -> String {
+    let skills = assets
         .iter()
-        .map(|profile| {
-            let count = assets
-                .iter()
-                .filter(|asset| asset.tags.iter().any(|tag| tag == profile.id))
-                .count();
-            format!("{}={count}", profile.id)
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+        .filter(|asset| asset.kind == Kind::Skill && asset.invalid.is_none())
+        .count();
+    let agents = PROFILES.iter().map(|profile| {
+        let count = assets
+            .iter()
+            .filter(|asset| {
+                asset.kind == Kind::Agent && asset.tags.iter().any(|tag| tag == profile.id)
+            })
+            .count();
+        format!(" {}={count}", profile.id)
+    });
+    iter::once(format!("skills={skills}"))
+        .chain(agents)
+        .collect()
 }
 
 /// `text` with each control character shown as its `\u{..}` escape: text of a source must not
