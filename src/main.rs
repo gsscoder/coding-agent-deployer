@@ -38,6 +38,9 @@ enum Command {
         /// Override changed-file and untracked-file conflicts
         #[arg(long)]
         force: bool,
+        /// Take over the assets with the same name deployed from another source
+        #[arg(long)]
+        replace: bool,
     },
     /// Remove all assets of a source from a target
     Undeploy {
@@ -144,7 +147,8 @@ fn run(command: Command) -> Result<ExitCode> {
             target,
             patterns,
             force,
-        } => deploy::deploy(&source, &target, &patterns, force),
+            replace,
+        } => deploy::deploy(&source, &target, &patterns, force, replace),
         Command::Undeploy {
             alias,
             target,

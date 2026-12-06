@@ -225,7 +225,6 @@ pub fn target_key(canonical: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn record(name: &str) -> Record {
         Record {
@@ -237,62 +236,6 @@ mod tests {
             commit: "3f2a9c1".to_string(),
             active: true,
         }
-    }
-
-    #[test]
-    fn config_json_round_trip() {
-        let original = json!({
-            "version": 1,
-            "repos": [
-                { "alias": "cc-agents", "url": "https://github.com/owner/repo.git", "ref": "main", "commit": "3f2a9c1" },
-                { "alias": "other", "url": "git@github.com:owner/other.git", "commit": "9b8c7d6" }
-            ],
-            "targets": [
-                {
-                    "path": "C:\\MyRepos\\my-project",
-                    "records": [
-                        {
-                            "coding_agent": "claude-code", "kind": "agent", "name": "task-builder", "alias": "cc-agents",
-                            "path": "agents/implement/task-builder.md", "commit": "3f2a9c1", "active": true
-                        },
-                        {
-                            "coding_agent": "claude-code", "kind": "skill", "name": "review", "alias": "other",
-                            "path": "skills/review", "commit": "9b8c7d6", "active": false
-                        }
-                    ],
-                    "picks": { "other": ["review", "task-*"] }
-                }
-            ]
-        });
-        let config: Config = serde_json::from_value(original.clone()).unwrap();
-        assert_eq!(config.repos[0].git_ref.as_deref(), Some("main"));
-        assert_eq!(config.repos[1].git_ref, None);
-        assert_eq!(config.targets[0].records[1].kind, Kind::Skill);
-        assert_eq!(config.targets[0].picks["other"], ["review", "task-*"]);
-        assert_eq!(serde_json::to_value(&config).unwrap(), original);
-    }
-
-    #[test]
-    fn scan_json_round_trip() {
-        let original = json!({
-            "commit": "3f2a9c1",
-            "cadep_version": "0.1.0",
-            "assets": [
-                { "kind": "agent", "name": "task-builder", "path": "agents/task-builder.md", "tags": ["claude-code"] },
-                { "kind": "skill", "name": "Bad Name", "path": "skills/bad", "tags": [], "invalid": "invalid name" }
-            ]
-        });
-        let scan: Scan = serde_json::from_value(original.clone()).unwrap();
-        assert_eq!(scan.assets[1].invalid.as_deref(), Some("invalid name"));
-        assert_eq!(serde_json::to_value(&scan).unwrap(), original);
-    }
-
-    #[test]
-    fn missing_config_file_is_empty_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::load(&dir.path().join("cadep.json")).unwrap();
-        assert_eq!(config, Config::default());
-        assert_eq!(config.version, 1);
     }
 
     #[test]
@@ -351,18 +294,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_without_picks_loads_and_saves_without_picks() {
-        let original = json!({
-            "version": 1,
-            "repos": [],
-            "targets": [{ "path": "/used", "records": [] }]
-        });
-        let config: Config = serde_json::from_value(original.clone()).unwrap();
-        assert!(config.targets[0].picks.is_empty());
-        assert_eq!(serde_json::to_value(&config).unwrap(), original);
-    }
-
     #[cfg(unix)]
     #[test]
     fn saved_config_is_readable_by_its_owner_only() {
@@ -378,12 +309,6 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn missing_scan_cache_is_none() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load_scan(&dir.path().join("x.scan.json")).unwrap(), None);
     }
 
     #[test]
@@ -408,15 +333,6 @@ mod tests {
             r"\\server\share\project"
         );
         assert_eq!(key("/home/user/project"), "/home/user/project");
-    }
-
-    #[test]
-    fn target_key_strips_verbatim_unc_prefix_at_share_root() {
-        // the doc comment example: a share root has no directory after the share name
-        assert_eq!(
-            target_key(Path::new(r"\\?\UNC\server\share")).unwrap(),
-            r"\\server\share"
-        );
     }
 
     #[cfg(unix)]

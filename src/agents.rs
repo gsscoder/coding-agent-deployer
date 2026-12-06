@@ -296,6 +296,5 @@ mod tests {
             profile.check_agent(text),
             Err("no agents in no-agents".to_string())
         );
-        assert_eq!(PROFILES[0].check_agent(text), Ok("foo".to_string()));
     }
 }

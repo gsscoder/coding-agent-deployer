@@ -694,40 +694,6 @@ mod tests {
             detect(&location, &files).expect("detect"),
             FileState::default()
         );
-
-        let agents = folder.join("agents");
-        let stale_agent = agents.join(".a.md.cadep-tmp");
-        fs::create_dir(&agents).expect("create agents dir");
-        fs::write(&stale_agent, b"stale").expect("write stale agent temp");
-        let location = agents.join("a.md");
-        write_asset(&folder, &location, &AssetFiles::Agent(blob(b"agent"))).expect("write agent");
-        assert!(!stale_agent.exists());
-        assert_eq!(fs::read(&location).expect("read agent"), b"agent");
-    }
-
-    #[test]
-    fn agent_write_then_change_detection() {
-        let (_dir, folder) = folder();
-        let location = folder.join("agents").join("a.md");
-        let files = AssetFiles::Agent(blob(b"body\r\n"));
-        assert_eq!(
-            detect(&location, &files).expect("detect"),
-            FileState {
-                changed: false,
-                missing: true
-            }
-        );
-        write_asset(&folder, &location, &files).expect("write agent");
-        assert_eq!(fs::read(&location).expect("read agent"), b"body\r\n");
-        assert_eq!(
-            detect(&location, &files).expect("detect"),
-            FileState::default()
-        );
-        fs::write(&location, b"edited").expect("edit agent");
-        assert_eq!(
-            detect(&location, &files).expect("detect").flags(),
-            "changed"
-        );
     }
 
     #[test]

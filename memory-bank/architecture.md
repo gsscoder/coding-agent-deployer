@@ -22,7 +22,7 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 | `src/scan.rs` | Discovery | `scan(tree, read)`: skill roots, agent candidates, validation, tags, non-UTF-8 paths, duplicates, skill file path safety |
 | `src/repo.rs` | Commands | `repo add/list/show/fetch/set-ref/remove` (`repo list` ref column `-` for a folder source); `scan_for(url, commit)`: scan cache hit or rescan; pub `fetch_scan`: fetch and scan, also used by `deploy` for implicit registration; shared function for the `added …` summary of `repo add` and `deploy` |
 | `src/target.rs` | Target core | `TargetDir`, `Report`, `FileState`; target resolution, home refusal, header and summary; location, change detection, conflicts, guarded write and delete; `matches_pattern`; `source`, `subject` |
-| `src/deploy.rs` | Commands | `deploy` (source resolution, folder source refusals `check_folder_source` and `agent_folder_holding`, implicit registration, pattern plan, `picks` upkeep), `undeploy`, `list`; pure pattern classification function |
+| `src/deploy.rs` | Commands | `deploy` (`--replace` takeover in `check_deploy`, source resolution, folder source refusals `check_folder_source` and `agent_folder_holding`, implicit registration, pattern plan, `picks` upkeep), `undeploy`, `list`; pure pattern classification function |
 | `src/set_asset.rs` | Commands | `set-asset`: script plan, interactive `dialoguer::MultiSelect` list, pure `interactive_plan` |
 | `src/update.rs` | Commands | `update`: per-record `plan` → `Step`, `apply` → `Applied`, new-asset hint (filtered by `picks`) |
 | `tests/common/mod.rs` | Test fixture | local git repo with given files; `Source::named` sets the repo dir name (derived alias); `Source::url()` = `file://` URL (git source), `Source::path()` = plain folder path (folder source); also mounted as `git::fixture` for unit tests |
@@ -80,6 +80,8 @@ main
 - New source (implicit registration): derive and check the alias (config unchanged on error) → `repo::fetch_scan` at remote HEAD → `RepoEntry` pushed into `config.repos` just before the first `Config::save` → `added …` summary from the shared `repo` function after that save; a run that writes nothing leaves the config unchanged
 - Pattern plan: a pure classification function in `deploy.rs` maps (scan assets, present coding agent ids, patterns) to one case per pattern, all before any write: selected / only absent coding agent folders (`missing_folder_error`, stop before any change) / only invalid (counted error per asset) / no match (counted error); selection = union of selected matches
 - Selected assets go through the existing per-asset loop (`check_deploy`, `materialize`); no patterns = all assets
+- `check_deploy` → `Deploy::Skip` (record of the same alias) | `Deploy::Write { replaces }`; a record with the same key from another alias: error with a `--replace` hint, also with `--force`; with `--replace`: `check_unchanged` on the old record, `check_untracked` when the old record is inactive, then `replaces = Some(index)`
+- Replace: `materialize`, then `std::mem::replace` of the record at the same index (new alias, commit, `active`), save, one `Report::warning` per replaced record; the old alias keeps its other records; its `picks` entry goes when no record is left (`Config::save`)
 - `Target.picks` change (decided from the alias state in the target before the loop) is saved with the first written record; `Config::save` removes entries left without records
 - `update::has_new_assets`: with a `picks` entry for the alias, only assets whose name matches its patterns; still compares against records of all aliases
 ### Asset files (`target.rs`)
@@ -98,6 +100,7 @@ main
 | Changed-file conflict blocks unless `--force` | `TargetDir::check_unchanged` |
 | Untracked-file conflict blocks unless `--force` | `TargetDir::check_untracked` (`symlink_metadata`, so a dangling link counts) |
 | `--force` never overrides path safety, home refusal, missing coding agent folder | those checks take no `force` argument |
+| A record key belongs to one alias per target; only `deploy --replace` moves it to another alias; `--force` does not | `deploy::check_deploy` (`replace` argument) |
 | Home is never a target | `TargetDir::resolve` |
 | Names are one safe path component | `agents::check_name` + `is_windows_reserved`; skill file components: `scan::is_safe_component`, case-only collisions in `scan::check_skill` |
 | Only blob modes `100644`, `100755` are listed; non-UTF-8 paths are reported, never read or written | `git::list_tree` (`Tree::non_utf8`) |

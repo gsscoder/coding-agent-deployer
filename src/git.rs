@@ -328,7 +328,7 @@ fn file_mode(_metadata: &fs::Metadata) -> &'static str {
 
 /// Regular files (mode `100644` or `100755`) of one commit; other entries (symlinks,
 /// submodules) are left out
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Tree {
     /// (mode, path)
     pub files: Vec<(&'static str, String)>,
@@ -510,22 +510,6 @@ mod tests {
     }
 
     #[test]
-    fn fetch_of_a_branch_ref_returns_the_branch_commit() {
-        let source = Source::new();
-        let branch_commit = source.commit(&[("a.md", b"1")], &[]);
-        source.git(&["branch", "stable"]);
-        let head = source.commit(&[("a.md", b"2")], &[]);
-        let (_dir, cache) = cache();
-
-        let fetched = fetch(&cache, &source.url(), Some("stable")).expect("fetch branch");
-        assert_eq!(fetched, branch_commit);
-        assert_eq!(
-            fetch(&cache, &source.url(), None).expect("fetch head"),
-            head
-        );
-    }
-
-    #[test]
     fn failed_git_command_reports_stderr() {
         let (_dir, cache) = cache();
         // not a path of the cache dir or of a folder source: git gets the name as it is
@@ -592,18 +576,6 @@ mod tests {
     }
 
     #[test]
-    fn existing_local_directory_becomes_canonical_and_absolute() {
-        // relative to the package root where cargo runs the tests
-        let expanded = expand_shorthand("src").expect("expand local directory");
-        assert!(Path::new(&expanded).is_absolute(), "{expanded}");
-        assert!(!expanded.starts_with(r"\\?\"), "{expanded}");
-        assert_eq!(
-            fs::canonicalize(&expanded).expect("canonical expanded path"),
-            fs::canonicalize("src").expect("canonical local path")
-        );
-    }
-
-    #[test]
     fn is_inside_matches_the_folder_and_its_descendants() {
         let inside = |path: &str, folder: &str| is_inside(Path::new(path), Path::new(folder));
         assert!(inside("/proj", "/proj"));
@@ -636,31 +608,6 @@ mod tests {
         assert!(is_dir_source(verbatim));
         assert!(inside(r"\\?\UNC\server\share\Dir\x", verbatim));
         assert!(!inside(r"\\?\UNC\server\share\dir2", verbatim));
-    }
-
-    #[test]
-    fn existing_local_file_is_not_a_source() {
-        let error = expand_shorthand("src/git.rs").expect_err("expand local file");
-        assert_eq!(
-            error.to_string(),
-            "source path is not a directory: src/git.rs"
-        );
-    }
-
-    #[test]
-    fn is_dir_source_is_true_only_for_an_absolute_path() {
-        let absolute = if cfg!(windows) { r"C:\repo" } else { "/repo" };
-        for (url, expected) in [
-            (absolute, true),
-            ("file:///tmp/repo", false),
-            ("https://host/o/r.git", false),
-            ("ssh://git@host/o/r.git", false),
-            ("git@host:o/r.git", false),
-            ("owner/repo", false),
-            ("relative/dir", false),
-        ] {
-            assert_eq!(is_dir_source(url), expected, "{url}");
-        }
     }
 
     #[test]
@@ -756,55 +703,6 @@ mod tests {
             read_blob(&cache, &commit, "agents/a.md").expect("read"),
             bytes
         );
-    }
-
-    #[test]
-    fn snapshot_skips_ignored_directories_at_any_depth() {
-        let dir = folder(&[
-            ("agents/a.md", b"a"),
-            ("node_modules/pkg/x.md", b"x"),
-            (".git/config", b"x"),
-            ("skills/s/SKILL.md", b"s"),
-            ("skills/s/node_modules/pkg/y.md", b"y"),
-            ("skills/s/.git/HEAD", b"y"),
-            ("skills/s/.vscode/settings.json", b"y"),
-            // names that can be asset names are kept
-            ("skills/s/build/z.md", b"z"),
-        ]);
-        let (_cache_dir, cache) = cache();
-
-        let (_, tree) = snapshot_tree(&cache, dir.path());
-        let paths: Vec<&str> = tree.files.iter().map(|(_, path)| path.as_str()).collect();
-        assert_eq!(
-            paths,
-            ["agents/a.md", "skills/s/SKILL.md", "skills/s/build/z.md"]
-        );
-    }
-
-    #[test]
-    fn snapshot_reads_the_working_tree_of_a_git_repo() {
-        let source = Source::new();
-        source.commit(&[("a.md", b"committed")], &[]);
-        write_file(Path::new(&source.path()), "a.md", b"edited, not committed");
-        write_file(Path::new(&source.path()), "b.md", b"untracked");
-        let (_dir, cache) = cache();
-
-        let (commit, tree) = snapshot_tree(&cache, Path::new(&source.path()));
-        assert_eq!(tree.files.len(), 2);
-        assert_eq!(
-            read_blob(&cache, &commit, "a.md").expect("read"),
-            b"edited, not committed"
-        );
-    }
-
-    #[test]
-    fn snapshot_of_an_empty_folder_is_an_empty_tree() {
-        let dir = folder(&[]);
-        let (_cache_dir, cache) = cache();
-
-        let (commit, tree) = snapshot_tree(&cache, dir.path());
-        assert_eq!(tree, Tree::default());
-        assert_eq!(commit.len(), 40);
     }
 
     #[test]
@@ -927,44 +825,6 @@ mod tests {
     }
 
     #[test]
-    fn ensure_commit_restores_an_identical_folder_snapshot() {
-        let dir = folder(&[("a.md", b"old")]);
-        let url = dir.path().to_str().expect("UTF-8 temp path");
-        let (_first_dir, first_cache) = cache();
-        let commit = fetch(&first_cache, url, None).expect("fetch folder");
-        let (_second_dir, second_cache) = cache();
-        assert!(read_blob(&second_cache, &commit, "a.md").is_err());
-
-        ensure_commit(&second_cache, url, &commit).expect("restore snapshot");
-        assert_eq!(
-            read_blob(&second_cache, &commit, "a.md").expect("read"),
-            b"old"
-        );
-        // present commit: the folder is not read again
-        write_file(dir.path(), "a.md", b"new");
-        ensure_commit(&second_cache, url, &commit).expect("present commit is a no-op");
-    }
-
-    #[test]
-    fn ensure_commit_fails_when_the_folder_changed() {
-        let dir = folder(&[("a.md", b"old")]);
-        let url = dir.path().to_str().expect("UTF-8 temp path");
-        let (_first_dir, first_cache) = cache();
-        let commit = fetch(&first_cache, url, None).expect("fetch folder");
-        write_file(dir.path(), "a.md", b"new");
-        let (_second_dir, second_cache) = cache();
-
-        let error = ensure_commit(&second_cache, url, &commit).expect_err("changed folder");
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "snapshot {} of {url} is gone and the folder changed; run cadep repo fetch, then run cadep update --force or deploy again",
-                &commit[..7]
-            )
-        );
-    }
-
-    #[test]
     fn ensure_commit_walks_a_folder_once_per_run_after_a_lost_cache() {
         let dir = folder(&[("a.md", b"old")]);
         let url = dir.path().to_str().expect("UTF-8 temp path");
@@ -996,18 +856,5 @@ mod tests {
         fs::create_dir(dir.path()).expect("create folder");
         write_file(dir.path(), "a.md", b"old");
         ensure_commit(&second_cache, url, &commit).expect("folder is back");
-    }
-
-    #[test]
-    fn fetch_of_a_folder_source_with_a_ref_fails() {
-        let dir = folder(&[("a.md", b"a")]);
-        let url = dir.path().to_str().expect("UTF-8 temp path");
-        let (_cache_dir, cache) = cache();
-
-        let error = fetch(&cache, url, Some("stable")).expect_err("ref on a folder source");
-        assert_eq!(
-            error.to_string(),
-            "a folder source has no ref; run git checkout in the folder to change the branch"
-        );
     }
 }

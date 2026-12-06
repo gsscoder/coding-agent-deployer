@@ -125,7 +125,7 @@ cadep undeploy cc-agents .
 | `cadep repo fetch [<alias>]` | Fetch one source, or all sources; read a local folder again. Projects do not change until you run `update` |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Projects do not change until you run `update`. Not for a local folder |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <source> <target> [<pattern>...] [--force]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change |
+| `cadep deploy <source> <target> [<pattern>...] [--force] [--replace]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing` |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
@@ -138,6 +138,7 @@ cadep undeploy cc-agents .
 - Untracked file: a file that `cadep` does not track is already at the location. `--force` overwrites it
 
 `--force` never overrides path safety checks, the refusal of your home directory, or a missing `.claude` folder.
+`deploy --replace` takes over the assets with the same name that are deployed from another source: `cadep` writes the copy of the new source, moves the record to the new source, and prints a warning for each replaced asset. Without `--replace`, also with `--force`, the deploy stops with an error for that asset. When you edited the old copy, `--replace` also needs `--force`. Use patterns to replace only some assets: `cadep deploy <source> . 'name' --replace`.
 There is no `--dry-run`. You can always restore deployed files from their source.
 
 ## Patterns

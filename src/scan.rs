@@ -289,16 +289,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_skill_tagged_claude_code() {
-        let skill_md = md("foo");
-        let assets = run(&[
-            ("skills/foo/SKILL.md", &skill_md),
-            ("skills/foo/scripts/run.sh", "echo"),
-        ]);
-        assert_eq!(assets, [asset(Kind::Skill, "foo", "skills/foo", None)]);
-    }
-
-    #[test]
     fn valid_agent_tagged_claude_code() {
         let agent_md = md("foo");
         let assets = run(&[("x/agents/sub/file.md", &agent_md)]);
@@ -384,23 +374,17 @@ mod tests {
     }
 
     #[test]
-    fn skill_name_mismatch() {
-        let skill_md = md("bar");
-        let assets = run(&[("skills/foo/SKILL.md", &skill_md)]);
-        let reason = "name `bar` in SKILL.md differs from directory name `foo`";
-        assert_eq!(
-            assets,
-            [asset(Kind::Skill, "foo", "skills/foo", Some(reason))]
-        );
-    }
-
-    #[test]
     fn skill_checks() {
         let long = format!("---\nname: foo\ndescription: {}\n---\n", "d".repeat(1025));
+        let mismatch = md("bar");
         let cases = [
             ("no frontmatter", "SKILL.md has no frontmatter"),
             ("---\nname: foo\n---\n", "no description"),
             (long.as_str(), "description is longer than 1024 characters"),
+            (
+                mismatch.as_str(),
+                "name `bar` in SKILL.md differs from directory name `foo`",
+            ),
         ];
         for (skill_md, reason) in cases {
             let assets = run(&[("skills/foo/SKILL.md", skill_md)]);

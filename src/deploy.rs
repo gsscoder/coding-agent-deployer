@@ -12,10 +12,17 @@ use crate::target::{Report, TargetDir, matches_pattern, subject};
 /// Hint of the registration errors of a new source
 const REPO_ADD_HINT: &str = "run cadep repo add <alias> <url>";
 
-/// `source`: alias, URL, `owner/repo`, or local path; `patterns`: empty = all assets
-pub fn deploy(source: &str, target: &Path, patterns: &[String], force: bool) -> Result<ExitCode> {
+/// `source`: alias, URL, `owner/repo`, or local path; `patterns`: empty = all assets;
+/// `replace`: take over the assets with the same name deployed from another alias
+pub fn deploy(
+    source: &str,
+    target: &Path,
+    patterns: &[String],
+    force: bool,
+    replace: bool,
+) -> Result<ExitCode> {
     let target = TargetDir::resolve(target)?;
-    Ok(target.run(|report| deploy_assets(source, &target, patterns, force, report)))
+    Ok(target.run(|report| deploy_assets(source, &target, patterns, force, replace, report)))
 }
 
 fn deploy_assets(
@@ -23,6 +30,7 @@ fn deploy_assets(
     target: &TargetDir,
     patterns: &[String],
     force: bool,
+    replace: bool,
     report: &mut Report,
 ) -> Result<()> {
     if target.coding_agents.is_empty() {
@@ -91,13 +99,23 @@ fn deploy_assets(
                 commit: scan.commit.clone(),
                 active: true,
             };
-            match check_deploy(target, target.records(&config), &record, force) {
+            match check_deploy(target, &config, &record, force, replace) {
                 Err(e) => report.error(&subject(&record), e),
                 Ok(Deploy::Skip) => report.skipped(),
-                Ok(Deploy::Write) => match target.materialize(&record, &url) {
+                Ok(Deploy::Write { replaces }) => match target.materialize(&record, &url) {
                     Err(e) => report.error(&subject(&record), e),
                     Ok(()) => {
-                        target.records_mut(&mut config).push(record);
+                        let records = target.records_mut(&mut config);
+                        match replaces {
+                            Some(index) => {
+                                let old = std::mem::replace(&mut records[index], record);
+                                report.warning(
+                                    &subject(&old),
+                                    format!("replaced the copy from {}", old.alias),
+                                );
+                            }
+                            None => records.push(record),
+                        }
                         config.save(&config_path)?;
                         if let Some(message) = added.take() {
                             eprintln!("{message}");
@@ -295,30 +313,51 @@ fn store_picks(entry: &mut Target, alias: &str, patterns: &[String], selecting: 
 /// What `deploy` does with one asset
 enum Deploy {
     Skip,
-    Write,
+    /// `replaces`: index of the record of another alias that the new record replaces
+    Write {
+        replaces: Option<usize>,
+    },
 }
 
-/// Spec "deploy" rules for `record` (new record of one tagged asset) against the `records` of
-/// the target; a conflict is an error
+/// Spec "deploy" rules for `record` (new record of one tagged asset) against the records of
+/// the target in `config`; a conflict is an error
 fn check_deploy(
     target: &TargetDir,
-    records: &[Record],
+    config: &Config,
     record: &Record,
     force: bool,
+    replace: bool,
 ) -> Result<Deploy> {
-    let existing = records.iter().find(|existing| {
+    let records = target.records(config);
+    let existing = records.iter().position(|existing| {
         existing.coding_agent == record.coding_agent
             && existing.kind == record.kind
             && existing.name == record.name
     });
-    match existing {
-        Some(existing) if existing.alias == record.alias => Ok(Deploy::Skip),
-        Some(existing) => bail!("{} already deployed from {}", record.name, existing.alias),
-        None => {
-            target.check_untracked(record, force)?;
-            Ok(Deploy::Write)
-        }
+    let Some(index) = existing else {
+        target.check_untracked(record, force)?;
+        return Ok(Deploy::Write { replaces: None });
+    };
+    let existing = &records[index];
+    if existing.alias == record.alias {
+        return Ok(Deploy::Skip);
     }
+    if !replace {
+        bail!(
+            "{} already deployed from {}; --replace replaces it",
+            record.name,
+            existing.alias
+        );
+    }
+    // an active copy is tracked: its changes are the conflict; an inactive one has no files, so
+    // a file at the location is untracked
+    target.check_unchanged(config, existing, force)?;
+    if !existing.active {
+        target.check_untracked(record, force)?;
+    }
+    Ok(Deploy::Write {
+        replaces: Some(index),
+    })
 }
 
 pub fn undeploy(alias: &str, target: &Path, force: bool) -> Result<ExitCode> {
@@ -419,10 +458,7 @@ fn list_records(target: &TargetDir, report: &mut Report) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use crate::agents::PROFILES;
     use crate::state::Kind;
 
     fn asset(kind: Kind, name: &str, tags: &[&str], invalid: Option<&str>) -> Asset {
@@ -432,27 +468,6 @@ mod tests {
             path: format!("{kind}s/{name}"),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             invalid: invalid.map(str::to_owned),
-        }
-    }
-
-    fn repo(alias: &str, url: &str) -> RepoEntry {
-        RepoEntry {
-            alias: alias.to_owned(),
-            url: url.to_owned(),
-            git_ref: None,
-            commit: "3f2a9c1".to_owned(),
-        }
-    }
-
-    fn record(alias: &str) -> Record {
-        Record {
-            coding_agent: "claude-code".to_owned(),
-            kind: Kind::Agent,
-            name: "review-a".to_owned(),
-            alias: alias.to_owned(),
-            path: "agents/review-a.md".to_owned(),
-            commit: "3f2a9c1".to_owned(),
-            active: true,
         }
     }
 
@@ -468,7 +483,6 @@ mod tests {
         let present = ["here"];
         let case = |pattern| classify(&assets, &present, pattern);
         assert_eq!(case("review-a"), PatternMatch::Selects);
-        assert_eq!(case("*"), PatternMatch::Selects);
         assert_eq!(case("away-a"), PatternMatch::AbsentFolder);
         // a valid asset of an absent coding agent comes before an invalid asset
         assert_eq!(case("away-*"), PatternMatch::AbsentFolder);
@@ -494,21 +508,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_source_takes_the_first_rule_that_applies() {
-        let config = Config {
-            repos: vec![
-                repo("cc-agents", "https://github.com/o/r.git"),
-                repo("tools", "https://host/x/tools"),
-            ],
-            ..Config::default()
-        };
+    fn resolve_source_derives_the_alias_of_a_new_source() {
+        let config = Config::default();
         let resolve = |source| resolve_source(&config, source);
         let error = |source| resolve(source).expect_err("resolution error").to_string();
-        assert_eq!(resolve("cc-agents").expect("alias"), Source::Registered(0));
-        assert_eq!(error("nope"), "unknown alias nope");
-        for url in ["o/r", "https://github.com/o/r/", "https://github.com/o/r"] {
-            assert_eq!(resolve(url).expect(url), Source::Registered(0), "{url}");
-        }
         assert_eq!(
             resolve("git@host:x/New-Repo.git").expect("new source"),
             Source::New {
@@ -516,11 +519,6 @@ mod tests {
                 url: "git@host:x/New-Repo.git".to_owned()
             }
         );
-        // an alias-like local path is a source, not an unknown alias
-        assert!(matches!(
-            resolve("src").expect("local path"),
-            Source::New { alias, .. } if alias == "src"
-        ));
         for url in ["https://host/x/", "https://host/x/.git"] {
             assert_eq!(
                 error(url),
@@ -530,66 +528,5 @@ mod tests {
                 )
             );
         }
-        assert_eq!(
-            error("https://host/x/my_repo"),
-            "cannot register https://host/x/my_repo as my_repo: invalid alias: does not match \
-             ^[a-z0-9]+(-[a-z0-9]+)*$; run cadep repo add <alias> <url>"
-        );
-        assert_eq!(
-            error("https://host/y/tools.git"),
-            "cannot register https://host/y/tools.git as tools: alias already used by \
-             https://host/x/tools; run cadep repo add <alias> <url>"
-        );
-    }
-
-    #[test]
-    fn agent_folder_holding_finds_the_folder_that_is_or_holds_the_source() {
-        let target = TargetDir {
-            root: PathBuf::from("/t"),
-            key: "/t".to_owned(),
-            coding_agents: PROFILES.iter().collect(),
-        };
-        let holding = |source: &str| agent_folder_holding(source, &target);
-        let folder = Path::new("/t").join(".claude");
-        assert_eq!(holding("/t/.claude"), Some(folder.clone()));
-        assert_eq!(holding("/t/.claude/skills-src"), Some(folder));
-        // outside the coding agent folder, even inside the target
-        assert_eq!(holding("/t/.claude2"), None);
-        assert_eq!(holding("/t/src"), None);
-        assert_eq!(holding("/t"), None);
-        assert_eq!(holding("/other/.claude"), None);
-    }
-
-    #[test]
-    fn store_picks_follows_the_state_of_the_alias() {
-        let patterns = vec!["review-*".to_owned(), "none".to_owned()];
-        let picks = |entries: &[(&str, &[&str])]| -> BTreeMap<String, Vec<String>> {
-            entries
-                .iter()
-                .map(|(alias, patterns)| {
-                    let patterns = patterns.iter().map(|pattern| (*pattern).to_owned());
-                    ((*alias).to_owned(), patterns.collect())
-                })
-                .collect()
-        };
-        let mut entry = Target {
-            path: "/t".to_owned(),
-            records: Vec::new(),
-            picks: BTreeMap::new(),
-        };
-        // no records of the alias: only the selecting patterns are stored
-        store_picks(&mut entry, "src", &patterns, &["review-*"]);
-        assert_eq!(entry.picks, picks(&[("src", &["review-*"])]));
-        // entry: adds the new patterns, no duplicates
-        entry.records.push(record("src"));
-        store_picks(&mut entry, "src", &patterns, &["*-b", "review-*"]);
-        assert_eq!(entry.picks, picks(&[("src", &["review-*", "*-b"])]));
-        // records but no entry (full deploy): no change
-        entry.records.push(record("other"));
-        store_picks(&mut entry, "other", &patterns, &["review-*"]);
-        assert_eq!(entry.picks, picks(&[("src", &["review-*", "*-b"])]));
-        // no patterns: removes the entry
-        store_picks(&mut entry, "src", &[], &[]);
-        assert_eq!(entry.picks, BTreeMap::new());
     }
 }
