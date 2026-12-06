@@ -1,4 +1,5 @@
-//! Local git source repos for tests: a non-bare work repo in a temp dir; its path is the source URL
+//! Local git source repos for tests: a non-bare work repo in a temp dir; `url()` is its `file://` URL
+//! (a git source), `path()` its plain path (a folder source)
 
 use std::fs;
 use std::path::PathBuf;
@@ -48,7 +49,18 @@ impl Source {
         source
     }
 
+    /// `file://` URL of the repo, so that cadep treats it as a git source: `file:///C:/x/source`
+    /// on Windows, `file:///tmp/x/source` on Unix
     pub fn url(&self) -> String {
+        let path = self.path().replace('\\', "/");
+        format!(
+            "file://{}{path}",
+            if path.starts_with('/') { "" } else { "/" }
+        )
+    }
+
+    /// Plain directory path of the repo; cadep treats it as a folder source
+    pub fn path(&self) -> String {
         self.repo.to_string_lossy().into_owned()
     }
 

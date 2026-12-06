@@ -202,8 +202,9 @@ fn repo_add_with_failed_fetch_leaves_config_unchanged() {
     assert_eq!(code(&env.run(&["repo", "add", "src", &source.url()])), 0);
     let config = env.config_json();
 
-    let missing = env.home.path().join("no-such-source");
-    let added = env.run(&["repo", "add", "other", path_str(&missing)]);
+    // a git source: the git error of the fetch
+    let missing = format!("{}-gone", source.url());
+    let added = env.run(&["repo", "add", "other", &missing]);
     assert_eq!(code(&added), 1);
     assert!(stderr(&added).contains("fetch"), "{}", stderr(&added));
     assert_eq!(env.config_json(), config);
@@ -1773,9 +1774,9 @@ fn set_asset_and_update_that_stop_after_the_header_end_with_the_summary_line() {
 fn repo_add_of_a_relative_local_path_stores_the_absolute_path() {
     let env = Env::new();
     let (source, _) = source_with_assets();
-    let url = source.url();
+    let path = source.path();
     // the temp dirs are siblings, so the source is at `../<temp dir>/<name>` from the working dir
-    let repo = Path::new(&url);
+    let repo = Path::new(&path);
     let parent = repo.parent().and_then(Path::file_name);
     let relative = Path::new("..")
         .join(parent.expect("source temp dir name"))
@@ -1787,13 +1788,16 @@ fn repo_add_of_a_relative_local_path_stores_the_absolute_path() {
     let config = env.config_json();
     let stored = config["repos"][0]["url"].as_str().expect("stored url");
     assert!(Path::new(stored).is_absolute(), "{stored}");
-    let canonical = |path: &str| std::fs::canonicalize(path).expect("canonical path");
-    assert_eq!(canonical(stored), canonical(&url));
+    assert_eq!(stored, target_key(repo));
+    // a folder source commit is a snapshot, not the git HEAD: a SHA that stays stable
+    let commit = first_repo_commit(&env);
+    assert_eq!(commit.len(), 40, "{commit}");
 
     // a later run from another working directory still finds the source
     let fetched = env.run(&["repo", "fetch"]);
     assert_eq!(code(&fetched), 0, "{}", stderr(&fetched));
     assert_eq!(stdout(&fetched), "src\tup to date\n");
+    assert_eq!(env.config_json()["repos"][0]["commit"], commit.as_str());
 }
 
 #[cfg(unix)]
@@ -2034,10 +2038,11 @@ fn source_with_stable_branch(env: &Env) -> (common::Source, String, String) {
     (source, stable, head)
 }
 
-/// Points the url of the first repo of the config at a missing path: any fetch fails
+/// Points the url of the first repo of the config at a missing relative path (a git source, not a
+/// folder source): any fetch fails
 fn break_first_url(env: &Env) -> serde_json::Value {
     let mut config = env.config_json();
-    config["repos"][0]["url"] = path_str(&env.home.path().join("gone")).into();
+    config["repos"][0]["url"] = "gone".into();
     write_config(env, &config);
     config
 }
@@ -2495,9 +2500,9 @@ fn deploy_from_a_relative_path_shaped_like_an_alias_registers_it() {
     // an existing local path is a source even when its text matches the alias pattern
     let env = Env::new();
     let source = common::Source::named("review-src");
-    let commit = commit_pick_assets(&source);
-    let url = source.url();
-    let parent = Path::new(&url).parent().expect("source temp dir");
+    commit_pick_assets(&source);
+    let path = source.path();
+    let parent = Path::new(&path).parent().expect("source temp dir");
     let target = claude_target();
 
     let deployed = env.run_in(
@@ -2505,17 +2510,18 @@ fn deploy_from_a_relative_path_shaped_like_an_alias_registers_it() {
         &["deploy", "review-src", path_str(target.path()), "review-a"],
     );
     assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    let config = env.config_json();
+    assert_eq!(config["repos"][0]["alias"], "review-src");
+    assert_eq!(config["repos"][0]["url"], target_key(Path::new(&path)));
+    // a folder source commit is a snapshot, not the git HEAD
+    let commit = first_repo_commit(&env);
     assert!(
         stderr(&deployed).contains(&added_line("review-src", &commit)),
         "{}",
         stderr(&deployed)
     );
-    let config = env.config_json();
-    assert_eq!(config["repos"][0]["alias"], "review-src");
-    let stored = config["repos"][0]["url"].as_str().expect("stored url");
-    let canonical = |path: &str| std::fs::canonicalize(path).expect("canonical path");
-    assert_eq!(canonical(stored), canonical(&url));
     assert_eq!(record_keys(&env), ["agent review-a review-src"]);
+    assert_eq!(first_records(&env)[0]["commit"], commit.as_str());
 }
 
 #[test]
@@ -2577,7 +2583,7 @@ fn deploy_from_a_url_without_a_repository_name_fails_before_git_runs() {
     let dir = std::env::current_dir().expect("current dir");
 
     for url in [
-        format!("{}{}", source.url(), std::path::MAIN_SEPARATOR),
+        format!("{}/", source.url()),
         "https://host.invalid/o/r/".to_owned(),
     ] {
         // git refuses the https protocol before any network access, should the check come late
@@ -2916,4 +2922,665 @@ fn update_hint_leaves_out_stored_patterns_that_select_no_asset_anymore() {
     );
     let deployed = env.run(&["deploy", "src", dir, "review-*"]);
     assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+}
+
+// folder sources: a source whose url is an absolute path; cadep reads the working tree
+
+/// Files of a folder source: agent `foo`, invalid agent `bad`, skill `bar` with one extra file
+const FOLDER_FILES: &[(&str, &[u8])] = &[
+    ("agents/foo.md", AGENT_FOO),
+    ("agents/bad.md", b"no frontmatter\n"),
+    ("skills/bar/SKILL.md", SKILL_BAR),
+    ("skills/bar/refs/notes.md", SKILL_BAR_NOTES),
+];
+
+const SKILL_BAR_V2: &[u8] = b"---\nname: bar\ndescription: does bar v2\n---\n";
+const SKILL_BAR_V3: &[u8] = b"---\nname: bar\ndescription: does bar v3\n---\n";
+
+/// Content of a valid skill `<name>`
+fn skill_of(name: &str) -> Vec<u8> {
+    format!("---\nname: {name}\ndescription: does {name}\n---\n").into_bytes()
+}
+
+/// Writes `files` (path, bytes) under `dir`, creating the dirs
+fn write_files(dir: &Path, files: &[(&str, &[u8])]) {
+    for (path, bytes) in files {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().expect("file parent")).expect("create dir");
+        std::fs::write(file, bytes).expect("write file");
+    }
+}
+
+/// Folder `<temp dir>/<name>` with `files` and no git repo; it lives as long as the `TempDir`
+fn plain_folder(name: &str, files: &[(&str, &[u8])]) -> (TempDir, std::path::PathBuf) {
+    let root = tempfile::tempdir().expect("folder temp dir");
+    let folder = root.path().join(name);
+    std::fs::create_dir(&folder).expect("create folder");
+    write_files(&folder, files);
+    (root, folder)
+}
+
+/// `FOLDER_FILES` folder registered as `src`
+fn folder_source(env: &Env) -> (TempDir, std::path::PathBuf) {
+    let (root, folder) = plain_folder("folder", FOLDER_FILES);
+    let added = env.run(&["repo", "add", "src", path_str(&folder)]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    (root, folder)
+}
+
+/// `folder_source` deployed into a new target
+fn deployed_folder(env: &Env) -> (TempDir, std::path::PathBuf, TempDir) {
+    let (root, folder) = folder_source(env);
+    let target = claude_target();
+    let deployed = env.run(&["deploy", "src", path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    (root, folder, target)
+}
+
+/// Commit of the first repo of the config
+fn first_repo_commit(env: &Env) -> String {
+    let config = env.config_json();
+    config["repos"][0]["commit"]
+        .as_str()
+        .expect("repo commit")
+        .to_owned()
+}
+
+#[test]
+fn repo_add_of_a_folder_without_git_stores_the_canonical_path_and_lists_the_assets() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+
+    let added = env.run(&["repo", "add", "src", path_str(&folder)]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let repo = env.config_json()["repos"][0].clone();
+    assert_eq!(repo["url"], target_key(&folder));
+    assert!(repo.get("ref").is_none(), "{repo}");
+    let commit = repo["commit"].as_str().expect("repo commit");
+    assert_eq!(commit.len(), 40, "{commit}");
+    let summary = format!(
+        "added src at {}: skills=1 claude-code=1 invalid=1",
+        &commit[..7]
+    );
+    assert!(stderr(&added).contains(&summary), "{}", stderr(&added));
+
+    let shown = env.run(&["repo", "show", "src"]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    assert_eq!(
+        stdout(&shown),
+        "agent\tbad\tinvalid\tagents/bad.md\tno frontmatter\n\
+         agent\tfoo\tclaude-code\tagents/foo.md\n\
+         skill\tbar\t\tskills/bar\n"
+    );
+}
+
+#[test]
+fn repo_list_shows_a_dash_as_the_ref_of_a_folder_source() {
+    // a folder source has no ref; `HEAD` would suggest a git ref
+    let env = Env::new();
+    let (_root, folder) = folder_source(&env);
+    let commit = first_repo_commit(&env);
+
+    let listed = env.run(&["repo", "list"]);
+    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    assert_eq!(
+        stdout(&listed),
+        format!(
+            "src\t{}\t-\t{}\tskills=1 claude-code=1\n",
+            target_key(&folder),
+            &commit[..7]
+        )
+    );
+}
+
+#[test]
+fn repo_add_of_an_empty_folder_registers_it_without_assets() {
+    // an empty folder is an empty tree, not an error
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", &[]);
+
+    let added = env.run(&["repo", "add", "src", path_str(&folder)]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    assert!(
+        stderr(&added).contains(": skills=0 claude-code=0 invalid=0"),
+        "{}",
+        stderr(&added)
+    );
+    let shown = env.run(&["repo", "show", "src"]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    assert_eq!(stdout(&shown), "");
+}
+
+#[test]
+fn repo_add_of_a_git_repo_path_reads_the_working_tree_and_ignores_git() {
+    // a local path that is a git repo is a folder source: uncommitted files count, history does not
+    let env = Env::new();
+    let source = common::Source::new();
+    let head = source.commit(&[("skills/old/SKILL.md", &skill_of("old"))], &[]);
+    let repo = std::path::PathBuf::from(source.path());
+    // uncommitted: a new skill, and one inside `.git`, which a snapshot skips
+    write_files(
+        &repo,
+        &[
+            ("skills/fresh/SKILL.md", &skill_of("fresh")),
+            (".git/skills/hidden/SKILL.md", &skill_of("hidden")),
+        ],
+    );
+
+    let added = env.run(&["repo", "add", "src", &source.path()]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    // a snapshot commit, not the commit of the git history
+    assert_ne!(first_repo_commit(&env), head);
+    let shown = env.run(&["repo", "show", "src"]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    assert_eq!(
+        stdout(&shown),
+        "skill\tfresh\t\tskills/fresh\nskill\told\t\tskills/old\n"
+    );
+}
+
+#[test]
+fn repo_add_of_a_registered_folder_with_a_trailing_separator_fails() {
+    // `same_url` ignores trailing separators of two folder paths
+    let env = Env::new();
+    let (_root, folder) = folder_source(&env);
+    let config = env.config_json();
+
+    let again = format!("{}{}", path_str(&folder), std::path::MAIN_SEPARATOR);
+    let added = env.run(&["repo", "add", "other", &again]);
+    assert_eq!(code(&added), 1);
+    assert!(
+        stderr(&added).contains("is already registered as `src`"),
+        "{}",
+        stderr(&added)
+    );
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_add_of_a_file_or_a_missing_folder_fails_and_leaves_the_config_unchanged() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+    let file = folder.join("agents").join("foo.md");
+
+    let as_file = env.run(&["repo", "add", "src", path_str(&file)]);
+    assert_eq!(code(&as_file), 1);
+    assert!(
+        stderr(&as_file).contains("not a directory"),
+        "{}",
+        stderr(&as_file)
+    );
+
+    let missing = env.home.path().join("no-such-folder");
+    let as_missing = env.run(&["repo", "add", "src", path_str(&missing)]);
+    assert_eq!(code(&as_missing), 1);
+    assert!(
+        stderr(&as_missing).contains("cannot read folder"),
+        "{}",
+        stderr(&as_missing)
+    );
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+}
+
+#[test]
+fn deploy_of_a_file_path_as_source_fails_with_not_a_directory() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+    let file = folder.join("agents").join("foo.md");
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", path_str(&file), path_str(target.path())]);
+    assert_eq!(code(&deployed), 1);
+    assert!(
+        stderr(&deployed).contains("not a directory"),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+    assert!(names(&target.path().join(".claude")).is_empty());
+}
+
+#[test]
+fn repo_add_with_a_ref_of_a_folder_source_fails_and_leaves_the_config_unchanged() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+
+    let added = env.run(&["repo", "add", "src", path_str(&folder), "--ref", "x"]);
+    assert_eq!(code(&added), 1);
+    assert!(
+        stderr(&added).contains("a folder source has no ref"),
+        "{}",
+        stderr(&added)
+    );
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+}
+
+#[test]
+fn repo_set_ref_of_a_folder_source_fails_and_leaves_the_config_unchanged() {
+    let env = Env::new();
+    let _folder = folder_source(&env);
+    let config = env.config_json();
+
+    let moved = env.run(&["repo", "set-ref", "src", "x"]);
+    assert_eq!(code(&moved), 1);
+    assert!(
+        stderr(&moved).contains("a folder source has no ref"),
+        "{}",
+        stderr(&moved)
+    );
+    assert_eq!(stdout(&moved), "");
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_set_ref_head_of_a_folder_source_fails_and_leaves_the_config_unchanged() {
+    let env = Env::new();
+    let _folder = folder_source(&env);
+    let config = env.config_json();
+
+    let moved = env.run(&["repo", "set-ref", "src", "HEAD"]);
+    assert_eq!(code(&moved), 1);
+    assert!(
+        stderr(&moved).contains("a folder source has no ref"),
+        "{}",
+        stderr(&moved)
+    );
+    assert_eq!(stdout(&moved), "");
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_fetch_of_a_folder_reports_up_to_date_until_a_file_changes() {
+    // same contents = same snapshot commit
+    let env = Env::new();
+    let (_root, folder) = folder_source(&env);
+    let old = first_repo_commit(&env);
+
+    let same = env.run(&["repo", "fetch"]);
+    assert_eq!(code(&same), 0, "{}", stderr(&same));
+    assert_eq!(stdout(&same), "src\tup to date\n");
+
+    write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V2)]);
+    let changed = env.run(&["repo", "fetch"]);
+    assert_eq!(code(&changed), 0, "{}", stderr(&changed));
+    let new = first_repo_commit(&env);
+    assert_ne!(new, old);
+    assert_eq!(
+        stdout(&changed),
+        format!("src\t{}\t{}\n", &old[..7], &new[..7])
+    );
+
+    let again = env.run(&["repo", "fetch", "src"]);
+    assert_eq!(stdout(&again), "src\tup to date\n");
+}
+
+#[test]
+fn repo_fetch_of_a_folder_does_not_change_a_target_until_update() {
+    let env = Env::new();
+    let (_root, folder, target) = deployed_folder(&env);
+    let old = first_repo_commit(&env);
+    let records = first_records(&env);
+    let skill = target
+        .path()
+        .join(".claude")
+        .join("skills")
+        .join("bar")
+        .join("SKILL.md");
+    write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V2)]);
+
+    let fetched = env.run(&["repo", "fetch"]);
+    assert_eq!(code(&fetched), 0, "{}", stderr(&fetched));
+    let new = first_repo_commit(&env);
+    assert_ne!(new, old);
+    assert_eq!(first_records(&env), records);
+    assert_eq!(std::fs::read(&skill).expect("read skill"), SKILL_BAR);
+
+    let updated = env.run(&["update", path_str(target.path())]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert_eq!(std::fs::read(&skill).expect("read skill"), SKILL_BAR_V2);
+    for record in first_records(&env) {
+        assert_eq!(record["commit"], new.as_str());
+    }
+}
+
+#[test]
+fn folder_source_skips_ignored_directories_at_any_depth() {
+    // names such as `node_modules` are never asset names, so no skill is found or deployed there
+    let env = Env::new();
+    let (_root, folder) = plain_folder(
+        "folder",
+        &[
+            ("skills/bar/SKILL.md", SKILL_BAR),
+            ("skills/bar/bin/run.sh", b"#!/bin/sh\necho bar\n"),
+            (
+                "skills/bar/node_modules/dep/index.js",
+                b"module.exports = 1;\n",
+            ),
+            ("node_modules/pkg/skills/ghost/SKILL.md", &skill_of("ghost")),
+        ],
+    );
+    let added = env.run(&["repo", "add", "src", path_str(&folder)]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let shown = env.run(&["repo", "show", "src"]);
+    assert_eq!(stdout(&shown), "skill\tbar\t\tskills/bar\n");
+
+    let target = claude_target();
+    let deployed = env.run(&["deploy", "src", path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    // `bin` is not on the ignore list: its files stay
+    let bar = target.path().join(".claude").join("skills").join("bar");
+    assert_eq!(names(&bar), ["SKILL.md", "bin"]);
+    assert_eq!(
+        std::fs::read(bar.join("bin").join("run.sh")).expect("read script"),
+        b"#!/bin/sh\necho bar\n"
+    );
+}
+
+#[test]
+fn deploy_of_a_folder_keeps_the_bytes_of_files_exact() {
+    // no line ending or filter conversion: CRLF, a lone CR, a NUL and a non-UTF-8 byte survive
+    const NOTES: &[u8] = b"one\r\ntwo\r\nthree\r\x00\xff\r\n";
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+    write_files(&folder, &[("skills/bar/refs/notes.md", NOTES)]);
+    assert_eq!(
+        code(&env.run(&["repo", "add", "src", path_str(&folder)])),
+        0
+    );
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", "src", path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    let claude = target.path().join(".claude");
+    let read = |path: &Path| std::fs::read(path).expect("read deployed file");
+    assert_eq!(read(&claude.join("agents").join("foo.md")), AGENT_FOO);
+    assert_eq!(
+        read(
+            &claude
+                .join("skills")
+                .join("bar")
+                .join("refs")
+                .join("notes.md")
+        ),
+        NOTES
+    );
+}
+
+#[test]
+fn deploy_of_an_unregistered_folder_registers_it_under_the_alias_of_the_folder_name() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("review-src", FOLDER_FILES);
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", path_str(&folder), path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    let config = env.config_json();
+    assert_eq!(config["repos"][0]["alias"], "review-src");
+    assert_eq!(config["repos"][0]["url"], target_key(&folder));
+    let commit = first_repo_commit(&env);
+    let message = format!(
+        "added review-src at {}: skills=1 claude-code=1 invalid=1\n",
+        &commit[..7]
+    );
+    assert!(
+        stderr(&deployed).contains(&message),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(
+        record_keys(&env),
+        ["agent foo review-src", "skill bar review-src"]
+    );
+    for record in first_records(&env) {
+        assert_eq!(record["commit"], commit.as_str());
+    }
+}
+
+/// Asserts that `deploy` stopped after its header on the overlap of source folder and `target`
+fn assert_overlap_refused(output: &Output, source: &Path, target: &Path) {
+    let header = format!(
+        "cadep \u{b7} {} \u{b7} coding agents: claude-code\n",
+        target_key(target)
+    );
+    let error = format!(
+        "error: cannot deploy {} into {}: the source folder is the target or contains it; \
+         use a source folder that does not contain the target\n",
+        target_key(source),
+        target_key(target)
+    );
+    assert_eq!(code(output), 1);
+    let err = stderr(output);
+    assert!(
+        err.starts_with(&header) && err.ends_with(&format!("{error}{}", summary(0, 0, 1))),
+        "{err}"
+    );
+}
+
+#[test]
+fn deploy_of_an_unregistered_folder_into_itself_or_a_target_inside_fails_before_any_fetch() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+    let inside = folder.join("sub");
+    for target in [&folder, &inside] {
+        std::fs::create_dir_all(target.join(".claude")).expect("create .claude");
+    }
+
+    for target in [&folder, &inside] {
+        let deployed = env.run(&["deploy", path_str(&folder), path_str(target)]);
+        assert_overlap_refused(&deployed, &folder, target);
+        assert!(names(&target.join(".claude")).is_empty());
+    }
+    // no fetch: neither a config nor a cache
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+    assert!(names(env.cache.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn deploy_of_a_folder_through_links_is_refused_as_an_overlap_and_writes_nothing() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+    let inside = folder.join("sub");
+    for target in [&folder, &inside] {
+        std::fs::create_dir_all(target.join(".claude")).expect("create .claude");
+    }
+    let links = tempfile::tempdir().expect("links dir");
+    let link = |name: &str, to: &Path| {
+        let link = links.path().join(name);
+        std::os::unix::fs::symlink(to, &link).expect("create link");
+        link
+    };
+    let (to_folder, to_inside) = (link("to-folder", &folder), link("to-inside", &inside));
+
+    // unregistered source: the target is reached through a link
+    for (target, real) in [(&to_folder, &folder), (&to_inside, &inside)] {
+        let deployed = env.run(&["deploy", path_str(&folder), path_str(target)]);
+        assert_overlap_refused(&deployed, &folder, real);
+        assert!(names(&real.join(".claude")).is_empty());
+    }
+    // unregistered source: the source is reached through a link
+    let deployed = env.run(&["deploy", path_str(&to_folder), path_str(&inside)]);
+    assert_overlap_refused(&deployed, &folder, &inside);
+    assert!(names(&inside.join(".claude")).is_empty());
+
+    // registered by the canonical path, target through a link
+    let added = env.run(&["repo", "add", "src", path_str(&folder)]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let config = env.config_json();
+    for (target, real) in [(&to_folder, &folder), (&to_inside, &inside)] {
+        let deployed = env.run(&["deploy", "src", path_str(target)]);
+        assert_overlap_refused(&deployed, &folder, real);
+        assert!(names(&real.join(".claude")).is_empty());
+    }
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn deploy_of_a_registered_folder_into_a_target_inside_it_fails_and_changes_nothing() {
+    let env = Env::new();
+    let (_root, folder) = folder_source(&env);
+    let target = folder.join("vendor");
+    std::fs::create_dir_all(target.join(".claude")).expect("create .claude");
+    let config = env.config_json();
+
+    let deployed = env.run(&["deploy", "src", path_str(&target)]);
+    assert_overlap_refused(&deployed, &folder, &target);
+    assert!(names(&target.join(".claude")).is_empty());
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn deploy_of_a_folder_inside_the_target_works() {
+    // the target holds the source, not the reverse: the snapshot never sees the deployed files
+    let env = Env::new();
+    let target = claude_target();
+    let folder = target.path().join("vendor").join("review-src");
+    write_files(&folder, FOLDER_FILES);
+
+    let deployed = env.run(&["deploy", path_str(&folder), path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).ends_with(&summary(2, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(
+        record_keys(&env),
+        ["agent foo review-src", "skill bar review-src"]
+    );
+}
+
+/// Deployed folder whose first snapshot is gone: the folder changed to v2 and was fetched, then
+/// the source cache was deleted and the folder changed to v3; returns the folder, the target and
+/// the short v2 commit that `update` cannot restore
+fn deployed_folder_with_lost_snapshot(env: &Env) -> (TempDir, std::path::PathBuf, TempDir, String) {
+    let (root, folder, target) = deployed_folder(env);
+    write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V2)]);
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+    let lost = first_repo_commit(env);
+    std::fs::remove_dir_all(env.cache.path().join("repos")).expect("delete source cache");
+    write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V3)]);
+    (root, folder, target, lost[..7].to_owned())
+}
+
+#[test]
+fn update_of_a_folder_whose_snapshot_is_gone_and_changed_fails_for_the_record() {
+    let env = Env::new();
+    let (_root, folder, target, lost) = deployed_folder_with_lost_snapshot(&env);
+    let config = env.config_json();
+
+    let updated = env.run(&["update", path_str(target.path())]);
+    assert_eq!(code(&updated), 1);
+    let error = format!(
+        "snapshot {lost} of {} is gone and the folder changed; run cadep repo fetch, then run cadep update --force or deploy again",
+        target_key(&folder)
+    );
+    assert!(stderr(&updated).contains(&error), "{}", stderr(&updated));
+    assert_eq!(env.config_json(), config);
+    let skill = target.path().join(".claude").join("skills").join("bar");
+    assert_eq!(
+        std::fs::read(skill.join("SKILL.md")).expect("read skill"),
+        SKILL_BAR
+    );
+}
+
+#[test]
+fn update_force_of_a_folder_works_after_fetch_when_the_old_snapshot_is_gone() {
+    // the old commit is only the baseline of change detection, which `--force` skips
+    let env = Env::new();
+    let (_root, _folder, target, _lost) = deployed_folder_with_lost_snapshot(&env);
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+    let new = first_repo_commit(&env);
+    let dir = path_str(target.path());
+
+    let plain = env.run(&["update", dir]);
+    assert_eq!(code(&plain), 1);
+    assert!(
+        stderr(&plain).contains("is gone and the folder changed"),
+        "{}",
+        stderr(&plain)
+    );
+
+    let forced = env.run(&["update", dir, "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
+    let skill = target.path().join(".claude").join("skills").join("bar");
+    assert_eq!(
+        std::fs::read(skill.join("SKILL.md")).expect("read skill"),
+        SKILL_BAR_V3
+    );
+    for record in first_records(&env) {
+        assert_eq!(record["commit"], new.as_str());
+    }
+}
+
+#[test]
+fn set_asset_on_restores_the_snapshot_of_an_unchanged_folder_after_the_cache_is_deleted() {
+    let env = Env::new();
+    let (_root, _folder, target) = deployed_folder(&env);
+    assert_eq!(code(&set_asset(&env, &target, "agent", &["off", "foo"])), 0);
+    std::fs::remove_dir_all(env.cache.path().join("repos")).expect("delete source cache");
+
+    let on = set_asset(&env, &target, "agent", &["on", "foo"]);
+    assert_eq!(code(&on), 0, "{}", stderr(&on));
+    assert!(!stderr(&on).contains("is gone"), "{}", stderr(&on));
+    let foo = target.path().join(".claude").join("agents").join("foo.md");
+    assert_eq!(std::fs::read(foo).expect("read agent"), AGENT_FOO);
+}
+
+#[test]
+fn repo_add_of_a_folder_that_contains_the_cache_fails_and_leaves_the_config_unchanged() {
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+    let cache = folder.join("cache");
+
+    let mut command = env.command(
+        &std::env::current_dir().expect("current dir"),
+        &["repo", "add", "src", path_str(&folder)],
+    );
+    let added = command
+        .env("CADEP_CACHE_DIR", &cache)
+        .output()
+        .expect("run cadep");
+    assert_eq!(code(&added), 1);
+    assert!(
+        stderr(&added).contains("the source folder contains the cadep cache"),
+        "{}",
+        stderr(&added)
+    );
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+}
+
+#[test]
+fn deploy_force_of_a_folder_inside_a_coding_agent_folder_fails_and_writes_nothing() {
+    // `--force` would overwrite the source files, and `undeploy` would delete them
+    let env = Env::new();
+    let target = claude_target();
+    let agent_folder = target.path().join(".claude");
+    for (alias, folder) in [
+        ("one", agent_folder.clone()),
+        ("two", agent_folder.join("skills-src")),
+    ] {
+        write_files(&folder, FOLDER_FILES);
+        let added = env.run(&["repo", "add", alias, path_str(&folder)]);
+        assert_eq!(code(&added), 0, "{}", stderr(&added));
+        let config = env.config_json();
+
+        let deployed = env.run(&["deploy", alias, path_str(target.path()), "--force"]);
+        let error = format!(
+            "error: cannot deploy {} into {}: the source folder is inside the coding agent folder {}; \
+             use a source folder outside it\n",
+            target_key(&folder),
+            target_key(target.path()),
+            target_key(&agent_folder)
+        );
+        assert_eq!(code(&deployed), 1);
+        assert!(
+            stderr(&deployed).ends_with(&format!("{error}{}", summary(0, 0, 1))),
+            "{}",
+            stderr(&deployed)
+        );
+        assert_eq!(env.config_json(), config);
+    }
+    assert_eq!(names(&agent_folder), ["agents", "skills", "skills-src"]);
+    assert_eq!(names(&agent_folder.join("skills")), ["bar"]);
 }

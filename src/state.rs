@@ -409,4 +409,59 @@ mod tests {
         );
         assert_eq!(key("/home/user/project"), "/home/user/project");
     }
+
+    #[test]
+    fn target_key_strips_verbatim_unc_prefix_at_share_root() {
+        // the doc comment example: a share root has no directory after the share name
+        assert_eq!(
+            target_key(Path::new(r"\\?\UNC\server\share")).unwrap(),
+            r"\\server\share"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_key_rejects_a_path_that_is_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let error = target_key(Path::new(OsStr::from_bytes(b"/tmp/\xff"))).expect_err("non-UTF-8");
+        assert!(
+            error
+                .to_string()
+                .starts_with("target path is not valid UTF-8"),
+            "{error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn target_key_rejects_a_path_that_is_not_utf8() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        // an unpaired surrogate is valid in a Windows name and has no UTF-8 form
+        let wide: Vec<u16> = r"C:\x".encode_utf16().chain([0xD800]).collect();
+        let error = target_key(Path::new(&OsString::from_wide(&wide))).expect_err("non-UTF-8");
+        assert!(
+            error
+                .to_string()
+                .starts_with("target path is not valid UTF-8"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn target_key_keeps_unc_path_without_verbatim_prefix() {
+        assert_eq!(
+            target_key(Path::new(r"\\server\share\dir")).unwrap(),
+            r"\\server\share\dir"
+        );
+    }
+
+    #[test]
+    fn target_key_keeps_drive_path_without_verbatim_prefix() {
+        assert_eq!(
+            target_key(Path::new(r"C:\MyRepos\project")).unwrap(),
+            r"C:\MyRepos\project"
+        );
+    }
 }

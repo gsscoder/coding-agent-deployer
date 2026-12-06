@@ -1,13 +1,13 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-0.1.4-blue)
+![version](https://img.shields.io/badge/version-0.1.8-blue)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
 
 ## Requirements
 
-- `git` on your `PATH`; `cadep` uses it for all network access and authentication
+- `git` on your `PATH`; `cadep` uses it for all network access and authentication, and to store a copy of a local folder source
 - A recent stable Rust toolchain to build (see `rust-version` in `Cargo.toml`)
 - Windows or Linux
 
@@ -24,6 +24,14 @@ cargo fmt --check
 
 The tests use temporary directories and local git repositories. They do not touch your real config or cache.
 
+On a Windows machine, you can also run the tests on Linux in WSL. The script needs a WSL distribution with Rust installed (rustup). It uses `Ubuntu-22.04` by default and keeps its build files in `~/cadep-target`. Extra arguments go to `cargo test`. On other operating systems, the script stops with an error.
+
+```
+./tests/run-tests-wsl.ps1                      # all tests
+./tests/run-tests-wsl.ps1 target_key           # only tests that match a name
+./tests/run-tests-wsl.ps1 -Distro Debian       # other WSL distribution
+```
+
 ## Install
 
 `cargo install` builds `cadep` and copies it to `~/.cargo/bin`, so you can run `cadep` from any directory:
@@ -36,7 +44,8 @@ cargo install --path .
 
 
 ```
-# 1. register a source under an alias (owner/repo means https://github.com/owner/repo.git)
+# 1. register a source under an alias (owner/repo means https://github.com/owner/repo.git;
+#    a local folder also works, see "Local folder sources")
 cadep repo add cc-agents owner/repo
 
 # 2. deploy all its assets into a project (the project must have a .claude folder)
@@ -69,6 +78,7 @@ After each change, reload or restart the coding agent. `cadep` prints a reminder
 - A name that looks like an alias but is not registered is an error (`unknown alias`)
 - Any other source is registered under the last part of its URL, without `.git`, in lowercase. `cadep` saves it only when the deploy writes at least one asset, and then prints the same `added ...` line as `repo add`
 - When that name is not a valid alias, or another URL already uses it, `cadep` stops and asks you to run `cadep repo add <alias> <url>` with an alias of your choice
+- A local path must be a directory. `cadep` registers it as a local folder source (see "Local folder sources")
 
 ## Sample usage
 
@@ -109,13 +119,13 @@ cadep undeploy cc-agents .
 
 | Command | What it does |
 |---|---|
-| `cadep repo add <alias> <url> [--ref <ref>]` | Register a source, fetch it, and scan it. Without `--ref`, `cadep` uses the remote HEAD |
-| `cadep repo list` | List the registered sources: alias, URL, ref, commit, skill count and agent count per coding agent |
+| `cadep repo add <alias> <url> [--ref <ref>]` | Register a source, fetch it, and scan it. `<url>` is a URL, `owner/repo`, or a local folder. Without `--ref`, `cadep` uses the remote HEAD. A local folder has no ref: `--ref` is an error |
+| `cadep repo list` | List the registered sources: alias, URL or folder path, ref (`-` for a local folder), commit, skill count and agent count per coding agent |
 | `cadep repo show <alias>` | List the assets of a source; invalid assets show the reason |
-| `cadep repo fetch [<alias>]` | Fetch one source, or all sources. Projects do not change until you run `update` |
-| `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Projects do not change until you run `update` |
+| `cadep repo fetch [<alias>]` | Fetch one source, or all sources; read a local folder again. Projects do not change until you run `update` |
+| `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Projects do not change until you run `update`. Not for a local folder |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <source> <target> [<pattern>...] [--force]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. `<source>` is an alias, or a URL or path that `cadep` registers on first use. Run it again to add new assets; tracked assets do not change |
+| `cadep deploy <source> <target> [<pattern>...] [--force]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing` |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
@@ -159,6 +169,25 @@ cadep set-asset agent . off 'test-*' 'task-?'
 - `cadep` changes only the rows that you changed
 
 Interactive mode needs a terminal. Without one, `cadep` stops with exit code 2 and shows the script form.
+
+## Local folder sources
+
+A source can be a local folder. It does not need a git repository. A source whose location is an absolute path is a local folder. `https://`, `ssh://`, `git@host:path`, and `file://` locations stay git sources.
+
+```
+cadep repo add my-assets /path/to/my-assets
+cadep deploy my-assets .
+```
+
+- `cadep` reads the files in the folder, not the git history. Also when the folder is a git repository: uncommitted and untracked files count
+- `cadep` skips symbolic links, every entry named `.git`, and directories with these names at any depth: `.git`, `node_modules`, `__pycache__`, `.venv`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.gradle`, `.next`, `.idea`, `.vs`, `.vscode`
+- Files are copied byte for byte, without line-ending conversion
+- A file that `cadep` cannot read, or a file name that is not valid UTF-8, stops the scan with an error
+- `cadep` never writes into the source folder. It keeps a copy in the source cache. The source cache must not be inside the folder; if it is, `cadep` stops with an error
+- A local folder has no ref. `--ref` and `repo set-ref <alias> <ref>` fail, also for `HEAD`. `repo list` shows `-` as ref. To change the branch, run `git checkout` in the folder
+- `cadep` reads the folder when you run `repo add`, `repo fetch`, or the first `deploy` of a new source. Later changes in the folder reach your projects only after `cadep repo fetch <alias>` and then `cadep update <target>`
+- `repo fetch` prints `up to date` when the contents of the folder did not change
+- If the cache is deleted, `cadep` reads the folder again. When the folder did not change, work continues. When it changed, `cadep` stops with an error; run `cadep repo fetch <alias>`, then `cadep update <target> --force`
 
 ## Where state lives
 

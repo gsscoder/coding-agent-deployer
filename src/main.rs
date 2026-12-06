@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 
 use state::Kind;
 
-/// Deploys coding agent assets (agents, skills) from git sources into target repositories
+/// Deploys coding agent assets (agents, skills) from git sources or local folders into target repositories
 #[derive(Parser)]
 #[command(name = "cadep", version)]
 struct Cli {

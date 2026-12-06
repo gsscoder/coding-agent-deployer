@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
@@ -32,7 +32,13 @@ fn deploy_assets(
     let mut config = Config::load(&config_path)?;
     // a new source enters the config in memory only; the first save after a write persists it
     let mut added = None;
-    let (index, scan) = match resolve_source(&config, source)? {
+    let resolved = resolve_source(&config, source)?;
+    let source_url = match &resolved {
+        Source::Registered(index) => &config.repos[*index].url,
+        Source::New { url, .. } => url,
+    };
+    check_folder_source(source_url, target)?;
+    let (index, scan) = match resolved {
         Source::Registered(index) => {
             let RepoEntry { url, commit, .. } = &config.repos[index];
             (index, repo::scan_for(url, commit)?)
@@ -153,6 +159,41 @@ fn resolve_source(config: &Config, source: &str) -> Result<Source> {
         );
     }
     Ok(Source::New { alias, url })
+}
+
+/// Refuses a folder source that overlaps `target`; runs before any fetch or write. Other
+/// sources pass
+fn check_folder_source(source_url: &str, target: &TargetDir) -> Result<()> {
+    if !git::is_dir_source(source_url) {
+        return Ok(());
+    }
+    // a folder that holds the target would snapshot the deployed files
+    if git::is_inside(Path::new(&target.key), Path::new(source_url)) {
+        bail!(
+            "cannot deploy {source_url} into {}: the source folder is the target or contains it; \
+             use a source folder that does not contain the target",
+            target.key
+        );
+    }
+    // `--force` would overwrite the source files, and `undeploy` would delete them
+    if let Some(folder) = agent_folder_holding(source_url, target) {
+        bail!(
+            "cannot deploy {source_url} into {}: the source folder is inside the coding agent folder {}; \
+             use a source folder outside it",
+            target.key,
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+/// Coding agent folder of `target` that is, or holds, folder `source`
+fn agent_folder_holding(source: &str, target: &TargetDir) -> Option<PathBuf> {
+    target
+        .coding_agents
+        .iter()
+        .map(|profile| Path::new(&target.key).join(profile.folder))
+        .find(|folder| git::is_inside(Path::new(source), folder))
 }
 
 /// What one deploy pattern matches in a scan: the first case that applies
@@ -381,6 +422,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::agents::PROFILES;
     use crate::state::Kind;
 
     fn asset(kind: Kind, name: &str, tags: &[&str], invalid: Option<&str>) -> Asset {
@@ -498,6 +540,24 @@ mod tests {
             "cannot register https://host/y/tools.git as tools: alias already used by \
              https://host/x/tools; run cadep repo add <alias> <url>"
         );
+    }
+
+    #[test]
+    fn agent_folder_holding_finds_the_folder_that_is_or_holds_the_source() {
+        let target = TargetDir {
+            root: PathBuf::from("/t"),
+            key: "/t".to_owned(),
+            coding_agents: PROFILES.iter().collect(),
+        };
+        let holding = |source: &str| agent_folder_holding(source, &target);
+        let folder = Path::new("/t").join(".claude");
+        assert_eq!(holding("/t/.claude"), Some(folder.clone()));
+        assert_eq!(holding("/t/.claude/skills-src"), Some(folder));
+        // outside the coding agent folder, even inside the target
+        assert_eq!(holding("/t/.claude2"), None);
+        assert_eq!(holding("/t/src"), None);
+        assert_eq!(holding("/t"), None);
+        assert_eq!(holding("/other/.claude"), None);
     }
 
     #[test]

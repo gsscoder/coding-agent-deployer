@@ -78,11 +78,17 @@ pub fn list() -> Result<ExitCode> {
                 String::new()
             }
         };
+        // a folder source has no ref
+        let default_ref = if git::is_dir_source(&repo.url) {
+            "-"
+        } else {
+            "HEAD"
+        };
         print_row(format_args!(
             "{}\t{}\t{}\t{}\t{counts}",
             repo.alias,
             repo.url,
-            repo.git_ref.as_deref().unwrap_or("HEAD"),
+            repo.git_ref.as_deref().unwrap_or(default_ref),
             short(&repo.commit)
         ))?;
     }
@@ -155,12 +161,15 @@ pub fn fetch(alias: Option<&str>) -> Result<ExitCode> {
 
 /// Row on a changed ref: alias, old and new ref, old and new short commit; else alias and
 /// `unchanged`. The hint on stderr names the targets that `update` must move; none when the
-/// commit is the same
+/// commit is the same. A folder source has no ref: always an error
 pub fn set_ref(alias: &str, git_ref: &str) -> Result<ExitCode> {
     let path = state::config_path()?;
     let mut config = Config::load(&path)?;
     let index = alias_index(&config, alias)?;
     let repo = &mut config.repos[index];
+    if git::is_dir_source(&repo.url) {
+        bail!(git::NO_REF_ERROR);
+    }
     if repo.git_ref.as_deref().unwrap_or("HEAD") == git_ref {
         print_row(format_args!(
             "{alias}\tref {git_ref} unchanged: nothing done"

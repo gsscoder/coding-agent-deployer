@@ -7,6 +7,7 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 ## System Shape
 - One binary `cadep`; Rust 2024; synchronous; no async runtime, no threads
 - `git` CLI child process does all source access, network, and authentication; no HTTP, TLS, archive, or YAML crate
+- Source kinds: git source (any URL) and folder source (stored `url` is an absolute path, `git::is_dir_source`); a folder source is read as a working tree, never as history, and is snapshotted into the same bare cache as a commit
 - State is central at user level: config `cadep.json` and a disposable cache; nothing is written into a target except asset files
 - One process at a time; no lock
 - Platforms: Windows, Linux; platform code: `cfg!(windows)` key compare, `#[cfg(unix)]` file mode
@@ -16,16 +17,16 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 |---|---|---|
 | `src/main.rs` | CLI | `clap` derive types `Cli`, `Command`, `RepoCommand`, `Switch`; dispatch; top-level `error: …` print |
 | `src/state.rs` | Config | serde types `Config`, `RepoEntry`, `Target` (with `picks`), `Record`, `Scan`, `Asset`, `Kind`; env overrides and paths; `cache_key`, `target_key`; `write_json` (temp + rename); `short` |
-| `src/git.rs` | Source access | `expand_shorthand`, `same_url`, `ensure_cache`, `fetch`, `ensure_commit`, `list_tree` (`Tree`), `read_blob`; git-missing error |
+| `src/git.rs` | Source access | `expand_shorthand` (existing local dir → canonical path), `same_url`, `is_dir_source`, `is_inside`, `ensure_cache`, `fetch`, `ensure_commit`, `snapshot` (folder → commit; `IGNORED_DIRS`, `add_files`, `hash_file`, `commit_index_info`, `SNAPSHOT_IDENTITY`), `list_tree` (`Tree`), `read_blob`; git-missing error |
 | `src/agents.rs` | Coding agent profiles | `Profile`, static `PROFILES`; name pattern and `check_name`; `is_windows_reserved`; `Frontmatter` key scanner; Claude Code agent check |
 | `src/scan.rs` | Discovery | `scan(tree, read)`: skill roots, agent candidates, validation, tags, non-UTF-8 paths, duplicates, skill file path safety |
-| `src/repo.rs` | Commands | `repo add/list/show/fetch/set-ref/remove`; `scan_for(url, commit)`: scan cache hit or rescan; pub `fetch_scan`: fetch and scan, also used by `deploy` for implicit registration; shared function for the `added …` summary of `repo add` and `deploy` |
+| `src/repo.rs` | Commands | `repo add/list/show/fetch/set-ref/remove` (`repo list` ref column `-` for a folder source); `scan_for(url, commit)`: scan cache hit or rescan; pub `fetch_scan`: fetch and scan, also used by `deploy` for implicit registration; shared function for the `added …` summary of `repo add` and `deploy` |
 | `src/target.rs` | Target core | `TargetDir`, `Report`, `FileState`; target resolution, home refusal, header and summary; location, change detection, conflicts, guarded write and delete; `matches_pattern`; `source`, `subject` |
-| `src/deploy.rs` | Commands | `deploy` (source resolution, implicit registration, pattern plan, `picks` upkeep), `undeploy`, `list`; pure pattern classification function |
+| `src/deploy.rs` | Commands | `deploy` (source resolution, folder source refusals `check_folder_source` and `agent_folder_holding`, implicit registration, pattern plan, `picks` upkeep), `undeploy`, `list`; pure pattern classification function |
 | `src/set_asset.rs` | Commands | `set-asset`: script plan, interactive `dialoguer::MultiSelect` list, pure `interactive_plan` |
 | `src/update.rs` | Commands | `update`: per-record `plan` → `Step`, `apply` → `Applied`, new-asset hint (filtered by `picks`) |
-| `tests/common/mod.rs` | Test fixture | local git repo with given files; `Source::named` sets the repo dir name (derived alias); also mounted as `git::fixture` for unit tests |
-| `tests/cli.rs` | Integration tests | run the built binary against local bare repos |
+| `tests/common/mod.rs` | Test fixture | local git repo with given files; `Source::named` sets the repo dir name (derived alias); `Source::url()` = `file://` URL (git source), `Source::path()` = plain folder path (folder source); also mounted as `git::fixture` for unit tests |
+| `tests/cli.rs` | Integration tests | run the built binary against local git repos (`file://`) and plain folders (`plain_folder`, `folder_source`) |
 - Split rule (`plan.md`): split a file only past about 600 lines
 
 ## Dependencies
@@ -41,9 +42,9 @@ main
  └─ state (Kind), set_asset uses main::Switch
 ```
 - `deploy` and `update` get scans only through `repo::scan_for`; exception: `deploy` of a new source uses `repo::fetch_scan`
-- `deploy` also calls `git::expand_shorthand` and `git::same_url` for source resolution (edge not drawn)
+- `deploy` also calls `git::expand_shorthand`, `git::same_url`, `git::is_dir_source`, `git::is_inside` for source resolution and refusals (edge not drawn)
 - `target` is the only module that writes or deletes files in a target
-- `git` and `state` know no command; `scan` is pure over `Tree` and a blob-read closure, so unit tests run it without git
+- `git` uses `state::short` and `state::target_key` (edge not drawn); `git` and `state` know no command; `scan` is pure over `Tree` and a blob-read closure, so unit tests run it without git
 - `agents` holds all coding agent specifics; a new coding agent = a new `PROFILES` row and its agent check; the core does not change
 
 ## Persistent State
@@ -54,17 +55,27 @@ main
 - `load_scan`: missing or unparsable file = `None` (stale); `scan_for` rescans when `commit` or `cadep_version` (`CARGO_PKG_VERSION`) differs
 - `target_key`: stored target path; strips `\\?\` and `\\?\UNC\`; `TargetDir::position_in` compares keys case-insensitively on Windows
 - Record location is never stored; `TargetDir::location` derives it from profile, kind, name
+- Folder source: `repos[].url` = canonical absolute path from `expand_shorthand`, `ref` absent; `cache_key` of the path names the cache and scan cache files like for a URL
+- Snapshot scratch files `cadep-snapshot.index`, `cadep-snapshot.index-info` live in the bare cache dir; removed after each snapshot (best effort), a stale index is removed before the next
 
 ## Data Flow
 ### Register and fetch (`repo.rs`)
-`expand_shorthand` → `ensure_cache` (`init --bare`, `gc.auto 0`) → `fetch` (`--depth 1`, ref or `HEAD`, `rev-parse FETCH_HEAD`) → `scan_for` → `list_tree` + `read_blob` → `scan::scan` → scan cache → config save last; `repo add` checks the URL against registered URLs with `git::same_url`; `repo add` failure leaves the config unchanged; `repo set-ref` runs the same fetch and scan at the new ref, then sets `ref` and `commit` together; targets change only with `update`
+`expand_shorthand` → `ensure_cache` (`init --bare`, `gc.auto 0`) → `fetch` (`--depth 1`, ref or `HEAD`, `rev-parse FETCH_HEAD`; folder source: `snapshot` instead, a ref is an error) → `scan_for` → `list_tree` + `read_blob` → `scan::scan` → scan cache → config save last; `repo add` checks the URL against registered URLs with `git::same_url`; `repo add` failure leaves the config unchanged; `repo set-ref` runs the same fetch and scan at the new ref, then sets `ref` and `commit` together; targets change only with `update`
+### Folder snapshot (`git::snapshot`)
+- Order: canonical folder and cache → refuse when `is_inside(cache, folder)` (before any object is written) → `add_files` walk: skip symlinks, `IGNORED_DIRS` at any depth, entries named `.git`; non-UTF-8 name = error; `hash_file` (`hash-object -w --no-filters --stdin`) per regular file; mode `100755` when the owner execute bit is set (Unix), else `100644`
+- Then `update-index -z --index-info` into a temp index (`GIT_INDEX_FILE` in the cache dir) → `write-tree` → `commit-tree`: no parent, fixed `SNAPSHOT_IDENTITY` name, email, and date; equal contents = equal SHA, so `repo fetch` sees `commit` unchanged
+- The result goes through `scan_for` like a git commit: scan cache, records, change detection, `update`
+- `ensure_commit` of an absent pinned commit of a folder source: `snapshot` again; same SHA = restored; other SHA = error `snapshot … is gone and the folder changed`; `update --force` skips the old-commit read (`check_unchanged`), so it continues after `repo fetch`
+- `ensure_commit` re-snapshot result is memoized in memory for one process
+- `repo set-ref` on a folder source always fails, also for `HEAD`: `repo::set_ref` checks before the unchanged comparison, with `git::NO_REF_ERROR`
 ### Target command (`deploy`, `undeploy`, `list`, `set-asset`, `update`)
 1. `TargetDir::resolve` (canonical dir, not home, present coding agents) or `TargetDir::absent` (`undeploy` of a deleted dir); failure here prints only `error:` (no header, no summary)
 2. `TargetDir::run(body)`: header → `body(&mut Report)` → an `Err` from `body` is printed and counted as one error → `Report::finish`: reload hints for coding agents with changed files, summary line, exit code
 3. Inside `body`: per record, problems go to `Report::error` / `Report::warning` and processing continues; the config is saved after each successful asset operation
 ### Deploy (`deploy.rs`)
 - Order: target resolution and header first; no coding agent folder stops before source resolution and any fetch
-- Source resolution, first match wins: registered alias → alias-like value that is not a local path: error, no `git` run → `expand_shorthand`, then `git::same_url` against `repos[].url`: that alias → new source
+- Source resolution, first match wins: registered alias → alias-like value that is not a local path: error, no `git` run → `expand_shorthand`, then `git::same_url` against `repos[].url`: that alias → new source; an existing local dir becomes its canonical path (a file is an error), so it is a folder source; `same_url` compares two folder paths without trailing separators, case-insensitive on Windows
+- Refusals, `check_folder_source` on the resolved URL (registered or new), after resolution and before `scan_for` or any fetch; only for a folder source; no `force` argument; an `Err` is a counted error after the header: the target (`TargetDir::key`) is or is inside the source folder (`git::is_inside`); the source folder is, or is inside, a present coding agent folder of the target (`agent_folder_holding`)
 - Registered source: `scan_for` at `repos[].commit`, no fetch
 - New source (implicit registration): derive and check the alias (config unchanged on error) → `repo::fetch_scan` at remote HEAD → `RepoEntry` pushed into `config.repos` just before the first `Config::save` → `added …` summary from the shared `repo` function after that save; a run that writes nothing leaves the config unchanged
 - Pattern plan: a pure classification function in `deploy.rs` maps (scan assets, present coding agent ids, patterns) to one case per pattern, all before any write: selected / only absent coding agent folders (`missing_folder_error`, stop before any change) / only invalid (counted error per asset) / no match (counted error); selection = union of selected matches
@@ -91,11 +102,17 @@ main
 | Names are one safe path component | `agents::check_name` + `is_windows_reserved`; skill file components: `scan::is_safe_component`, case-only collisions in `scan::check_skill` |
 | Only blob modes `100644`, `100755` are listed; non-UTF-8 paths are reported, never read or written | `git::list_tree` (`Tree::non_utf8`) |
 | `100755` → `0o755` on Unix; default permissions elsewhere | `target::set_executable` |
-| No line-ending conversion | `git::read_blob` (`cat-file blob`, raw bytes) |
+| No line-ending conversion | `git::read_blob` (`cat-file blob`, raw bytes); snapshot: `git::hash_file` (`--no-filters`) |
 | No git command runs in a target | `git` functions take only a cache path (`git -C <cache>`) |
+| A source folder is never written; the snapshot writes only the cache | `git::snapshot`: read-only walk, `hash-object --stdin`, scratch index in the cache dir |
+| The cache is never inside a source folder | `git::snapshot`: `is_inside(canonical cache, canonical folder)` bails before the walk |
+| A folder source has no ref | `git::fetch` bails when `git_ref` is set; `repo::set_ref` bails first (text `git::NO_REF_ERROR`) |
+| A folder source never overlaps the target or a coding agent folder of the target | `deploy::check_folder_source` (`git::is_inside`, `agent_folder_holding`); `--force` does not apply |
+| Equal folder contents = equal commit SHA | `git::snapshot`: tree built by git from the file set, no parent, `SNAPSHOT_IDENTITY` |
 
 ## Key Types
 - `Target` (`state.rs`): `path` (stored key), `records`, `picks` (alias → patterns of `deploy` with patterns; serde default empty, not serialized when empty)
+- `RepoEntry` (`state.rs`): `alias`, `url` (folder source = absolute path), `git_ref` (serde `ref`; `None` for a folder source and for the remote HEAD), `commit`
 - `Record` (`state.rs`): key in a target = (`coding_agent`, `kind`, `name`); `alias`, `path` (source-relative), `commit`, `active`
 - `Asset` (`state.rs`): (`kind`, `name`) in a source; `tags` = coding agent ids; `invalid` = reason
 - `Profile` (`agents.rs`): `id`, `folder`, `agent_dir: Option` (`None` = coding agent without agents; `check_agent` then fails with `no agents in <id>`), `skill_dir`, private `agent_check`, `reload_hint`
@@ -110,16 +127,20 @@ main
 - `main`: `Err` before a header → `error: <reason>`, exit 1
 - Target command: `Report::finish` → exit 1 when `errors > 0`, else 0
 - Exit 2: `clap` usage errors (`<on|off>` without a pattern via `requires = "patterns"`); interactive `set-asset` without a terminal on stdin and stdout (`set_asset::run`, before target resolution)
+- Folder source errors are `bail!` in `git` and `deploy`: ref on a folder, cache inside the folder, unreadable file, non-UTF-8 file name, gone snapshot, deploy refusals; in `repo fetch` they print as `error: <alias>: …` and set exit 1; the deploy refusals print after the header and count as one error
 - Missing `git`: `git::run` maps `NotFound` to `git not found on PATH`
 
 ## Tests
 - Unit tests: `#[cfg(test)]` modules in `agents.rs`, `deploy.rs`, `git.rs`, `scan.rs`, `set_asset.rs`, `state.rs`, `target.rs`
-- Integration tests: `tests/cli.rs` runs `env!("CARGO_BIN_EXE_cadep")`; each test sets `CADEP_CONFIG_DIR`, `CADEP_CACHE_DIR`, `CADEP_HOME_DIR` to temp dirs; sources are local repos from `tests/common/mod.rs`
+- Integration tests: `tests/cli.rs` runs `env!("CARGO_BIN_EXE_cadep")`; each test sets `CADEP_CONFIG_DIR`, `CADEP_CACHE_DIR`, `CADEP_HOME_DIR` to temp dirs; sources are local repos from `tests/common/mod.rs` (`Source::url()` = `file://` URL, a git source; `Source::path()` = plain path, a folder source) and plain folders (`plain_folder`); snapshot unit tests in `git.rs` (Unix-only: symlinks, exec bit, non-UTF-8 name)
 - Checks per change: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
 
 ## Known Ceilings
-Deliberate shortcuts; each has a `ponytail:` comment in code, except the last
+Deliberate shortcuts; each has a `ponytail:` comment in code, except the folder source ceilings on `ensure_commit` and file names, and the last
 - `git::read_blob`: one `git` process per blob; upgrade: `cat-file --batch`
+- `git::snapshot`: one `git hash-object` process per file; upgrade: `hash-object --stdin-paths`
+- `git::ensure_commit`: a missing pinned commit of a folder source costs a full snapshot, memoized per process; repeated runs without the commit snapshot again
+- `git::snapshot`: a non-UTF-8 file name fails the whole snapshot (no skip); unreadable files fail it too
 - `target::read_asset`: one `ls-tree` per record; `update` reads an active record twice (old and new commit); upgrade: one tree listing per alias commit
 - `TargetDir::absent`: links and short names not resolved; upgrade: canonicalize the longest existing ancestor
 - `agents.rs` frontmatter scanner: not a YAML parser; upgrade: YAML crate if a coding agent rejects files that pass
