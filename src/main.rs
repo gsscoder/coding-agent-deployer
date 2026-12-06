@@ -124,7 +124,7 @@ fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("{}", target::error_line(format!("{e:#}")));
             ExitCode::FAILURE
         }
     }

@@ -13,6 +13,7 @@ use crate::agents::{PROFILES, matches_name_pattern};
 use crate::git;
 use crate::scan;
 use crate::state::{self, Asset, Config, Kind, RepoEntry, Scan, short};
+use crate::target;
 
 const CADEP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -73,7 +74,7 @@ pub fn list() -> Result<ExitCode> {
         let counts = match scan_for(&repo.url, &repo.commit) {
             Ok(scan) => valid_counts(&scan.assets),
             Err(e) => {
-                eprintln!("error: {}: {e:#}", repo.alias);
+                eprintln!("{}", target::error_line(format!("{}: {e:#}", repo.alias)));
                 code = ExitCode::FAILURE;
                 String::new()
             }
@@ -150,7 +151,7 @@ pub fn fetch(alias: Option<&str>) -> Result<ExitCode> {
                 repo.commit = scan.commit;
             }
             Err(e) => {
-                eprintln!("error: {}: {e:#}", repo.alias);
+                eprintln!("{}", target::error_line(format!("{}: {e:#}", repo.alias)));
                 code = ExitCode::FAILURE;
             }
         }

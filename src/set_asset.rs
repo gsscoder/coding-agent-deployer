@@ -22,8 +22,11 @@ pub fn run(
 ) -> Result<ExitCode> {
     if state.is_none() && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         eprintln!(
-            "error: interactive mode needs a terminal on stdin and stdout; script form: \
-             cadep set-asset <kind> <target> <on|off> '<pattern>'..."
+            "{}",
+            target::error_line(
+                "interactive mode needs a terminal on stdin and stdout; script form: \
+                 cadep set-asset <kind> <target> <on|off> '<pattern>'..."
+            )
         );
         return Ok(ExitCode::from(2));
     }

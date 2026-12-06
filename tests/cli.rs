@@ -56,6 +56,7 @@ impl Env {
             .env("CADEP_CONFIG_DIR", self.config.path())
             .env("CADEP_CACHE_DIR", self.cache.path())
             .env("CADEP_HOME_DIR", self.home.path())
+            .env_remove("CLICOLOR_FORCE")
             .stdin(std::process::Stdio::null());
         common::isolate_git(&mut command);
         command
@@ -74,7 +75,10 @@ fn stdout(o: &Output) -> String {
 }
 
 fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
+    let text = String::from_utf8_lossy(&o.stderr).into_owned();
+    // stderr is a pipe here: no ANSI color codes
+    assert!(!text.contains('\x1b'), "{text}");
+    text
 }
 
 fn code(o: &Output) -> i32 {
@@ -485,7 +489,7 @@ fn claude_target() -> TempDir {
 /// Summary line of a run that deletes and updates nothing and has no warning
 fn summary(written: usize, skipped: usize, errors: usize) -> String {
     format!(
-        "done: {written} written, 0 deleted, 0 updated, {skipped} skipped, errors: {errors}, warnings: 0\n"
+        "\ndone: {written} written, 0 deleted, 0 updated, {skipped} skipped, errors: {errors}, warnings: 0\n"
     )
 }
 
@@ -1213,7 +1217,7 @@ fn update_removes_assets_gone_upstream_and_suggests_deploy_for_new_ones() {
         "new assets in src: run cadep deploy src {}\n",
         target_key(target.path())
     );
-    let done = "done: 1 written, 1 deleted, 0 updated, 0 skipped, errors: 0, warnings: 1\n";
+    let done = "\ndone: 1 written, 1 deleted, 0 updated, 0 skipped, errors: 0, warnings: 1\n";
     assert!(
         err.contains("warning: claude-code skill bar: no longer in src; removed\n")
             && err.contains(&suggestion)
@@ -1303,7 +1307,7 @@ fn update_that_writes_without_coding_agent_folder_changes_nothing() {
 /// Summary line of a run that updates nothing and has no warning
 fn totals(written: usize, deleted: usize, skipped: usize, errors: usize) -> String {
     format!(
-        "done: {written} written, {deleted} deleted, 0 updated, {skipped} skipped, errors: {errors}, warnings: 0\n"
+        "\ndone: {written} written, {deleted} deleted, 0 updated, {skipped} skipped, errors: {errors}, warnings: 0\n"
     )
 }
 
@@ -1642,7 +1646,7 @@ fn target_commands_print_header_first_rows_on_stdout_and_summary_last() {
     assert_eq!(
         stderr(&undeployed),
         format!(
-            "{header}{hint}done: 0 written, 1 deleted, 1 updated, 0 skipped, errors: 0, warnings: 0\n"
+            "{header}{hint}\ndone: 0 written, 1 deleted, 1 updated, 0 skipped, errors: 0, warnings: 0\n"
         )
     );
 }
@@ -1656,7 +1660,7 @@ fn set_asset_off_without_files_to_delete_counts_updated_without_reload_hint() {
     let env = Env::new();
     let (_source, target) = deployed_target(&env);
     let claude = target.path().join(".claude");
-    let updated = "done: 0 written, 0 deleted, 1 updated, 0 skipped, errors: 0, warnings: 0\n";
+    let updated = "\ndone: 0 written, 0 deleted, 1 updated, 0 skipped, errors: 0, warnings: 0\n";
     std::fs::remove_file(claude.join("agents").join("foo.md")).expect("delete agent");
 
     let off = set_asset(&env, &target, "agent", &["off", "foo"]);
