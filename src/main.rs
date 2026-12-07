@@ -122,7 +122,7 @@ fn parse_pattern(pattern: &str) -> Result<String, String> {
         && <Kind as clap::ValueEnum>::from_str(prefix, true).is_err()
     {
         return Err(format!(
-            "invalid pattern '{pattern}': unknown kind '{prefix}'; use agent or skill"
+            "invalid pattern '{pattern}': unknown kind '{prefix}'\n  use agent or skill"
         ));
     }
     Ok(pattern.to_owned())

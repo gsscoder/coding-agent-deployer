@@ -189,6 +189,16 @@ pub fn scan_cache_path(url: &str) -> Result<PathBuf> {
     Ok(repos_cache_dir()?.join(format!("{}.scan.json", cache_key(url))))
 }
 
+/// `text` as a CLI sample: blue (#3498DB) on stderr when colors are enabled; only the foreground color
+/// is reset, so a bold line stays bold
+pub fn sample(text: &str) -> String {
+    if dialoguer::console::colors_enabled_stderr() {
+        format!("\x1b[38;2;52;152;219m{text}\x1b[39m")
+    } else {
+        text.to_owned()
+    }
+}
+
 fn repos_cache_dir() -> Result<PathBuf> {
     let dir = std::env::var_os("CADEP_CACHE_DIR")
         .map(PathBuf::from)

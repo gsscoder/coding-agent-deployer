@@ -6,11 +6,13 @@ use anyhow::{Context, Result, bail};
 use crate::agents::matches_name_pattern;
 use crate::git;
 use crate::repo;
-use crate::state::{self, Asset, Config, Record, RepoEntry, Target, short};
+use crate::state::{self, Asset, Config, Record, RepoEntry, Target, sample, short};
 use crate::target::{Report, TargetDir, matches_asset, subject};
 
 /// Hint of the registration errors of a new source
-const REPO_ADD_HINT: &str = "run cadep repo add <alias> <url>";
+fn repo_add_hint() -> String {
+    format!("run {}", sample("cadep repo add <alias> <url>"))
+}
 
 /// `source`: alias, URL, `owner/repo`, or local path; `patterns`: empty = all assets;
 /// `replace`: take over the assets with the same name deployed from another alias
@@ -80,6 +82,7 @@ fn deploy_assets(
                 .iter()
                 .any(|pattern| matches_asset(pattern, asset.kind, &asset.name))
     };
+    let mut skipped = 0usize;
     for profile in &target.coding_agents {
         let mut tagged = scan
             .assets
@@ -101,7 +104,10 @@ fn deploy_assets(
             };
             match check_deploy(target, &config, &record, force, replace) {
                 Err(e) => report.error(&subject(&record), e),
-                Ok(Deploy::Skip) => report.skipped(),
+                Ok(Deploy::Skip) => {
+                    report.skipped();
+                    skipped += 1;
+                }
                 Ok(Deploy::Write { replaces }) => match target.materialize(&record, &url) {
                     Err(e) => report.error(&subject(&record), e),
                     Ok(()) => {
@@ -125,6 +131,15 @@ fn deploy_assets(
                 },
             }
         }
+    }
+    if skipped > 0 {
+        eprintln!(
+            "hint: skipped assets are already deployed from {alias}\n  \
+             to refresh them, run {}\n  \
+             then run {}",
+            sample(&format!("cadep repo fetch {alias}")),
+            sample("cadep update <target>")
+        );
     }
     Ok(())
 }
@@ -162,18 +177,23 @@ fn resolve_source(config: &Config, source: &str) -> Result<Source> {
         .map_or(url.as_str(), |(_, last)| last);
     let alias = last.strip_suffix(".git").unwrap_or(last).to_lowercase();
     if alias.is_empty() {
-        bail!("cannot register {url}: no repository name in the URL; {REPO_ADD_HINT}");
+        bail!(
+            "cannot register {url}: no repository name in the URL\n  {}",
+            repo_add_hint()
+        );
     }
     if !matches_name_pattern(&alias) {
         bail!(
             "cannot register {url} as {alias}: invalid alias: does not match \
-             ^[a-z0-9]+(-[a-z0-9]+)*$; {REPO_ADD_HINT}"
+             ^[a-z0-9]+(-[a-z0-9]+)*$\n  {}",
+            repo_add_hint()
         );
     }
     if let Some(other) = config.repos.iter().find(|repo| repo.alias == alias) {
         bail!(
-            "cannot register {url} as {alias}: alias already used by {}; {REPO_ADD_HINT}",
-            other.url
+            "cannot register {url} as {alias}: alias already used by {}\n  {}",
+            other.url,
+            repo_add_hint()
         );
     }
     Ok(Source::New { alias, url })
@@ -188,7 +208,7 @@ fn check_folder_source(source_url: &str, target: &TargetDir) -> Result<()> {
     // a folder that holds the target would snapshot the deployed files
     if git::is_inside(Path::new(&target.key), Path::new(source_url)) {
         bail!(
-            "cannot deploy {source_url} into {}: the source folder is the target or contains it; \
+            "cannot deploy {source_url} into {}: the source folder is the target or contains it\n  \
              use a source folder that does not contain the target",
             target.key
         );
@@ -196,7 +216,7 @@ fn check_folder_source(source_url: &str, target: &TargetDir) -> Result<()> {
     // `--force` would overwrite the source files, and `undeploy` would delete them
     if let Some(folder) = agent_folder_holding(source_url, target) {
         bail!(
-            "cannot deploy {source_url} into {}: the source folder is inside the coding agent folder {}; \
+            "cannot deploy {source_url} into {}: the source folder is inside the coding agent folder {}\n  \
              use a source folder outside it",
             target.key,
             folder.display()
@@ -344,7 +364,7 @@ fn check_deploy(
     }
     if !replace {
         bail!(
-            "{} already deployed from {}; --replace replaces it",
+            "{} already deployed from {}\n  --replace replaces it",
             record.name,
             existing.alias
         );
@@ -523,8 +543,8 @@ mod tests {
             assert_eq!(
                 error(url),
                 format!(
-                    "cannot register {url}: no repository name in the URL; \
-                     run cadep repo add <alias> <url>"
+                    "cannot register {url}: no repository name in the URL\n  run {}",
+                    sample("cadep repo add <alias> <url>")
                 )
             );
         }

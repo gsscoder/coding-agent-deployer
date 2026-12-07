@@ -634,9 +634,9 @@ fn deploy_of_a_name_deployed_from_another_alias_fails() {
         assert_eq!(code(&deployed), 1);
         assert!(
             stderr(&deployed).contains(
-                "error: claude-code agent foo: foo already deployed from src; --replace replaces it\n"
+                "error: claude-code agent foo: foo already deployed from src\n  --replace replaces it\n"
             ) && stderr(&deployed).contains(
-                "error: claude-code skill bar: bar already deployed from src; --replace replaces it\n"
+                "error: claude-code skill bar: bar already deployed from src\n  --replace replaces it\n"
             ),
             "{}",
             stderr(&deployed)
@@ -919,6 +919,15 @@ fn deploy_with_replace_skips_assets_already_deployed_from_the_same_alias() {
     assert_eq!(code(&again), 0, "{}", stderr(&again));
     assert!(
         stderr(&again).contains(&summary(0, 2, 0)),
+        "{}",
+        stderr(&again)
+    );
+    assert!(
+        stderr(&again).contains(
+            "hint: skipped assets are already deployed from src\n  \
+             to refresh them, run cadep repo fetch src\n  \
+             then run cadep update <target>\n\ndone:"
+        ),
         "{}",
         stderr(&again)
     );
@@ -1219,7 +1228,7 @@ fn update_removes_assets_gone_upstream_and_suggests_deploy_for_new_ones() {
     );
     let done = "\ndone: 1 written, 1 deleted, 0 updated, 0 skipped, errors: 0, warnings: 1\n";
     assert!(
-        err.contains("warning: claude-code skill bar: no longer in src; removed\n")
+        err.contains("warning: claude-code skill bar: no longer in src\n  removed\n")
             && err.contains(&suggestion)
             && err.find(&suggestion) < err.find(done),
         "{err}"
@@ -1974,8 +1983,8 @@ fn update_removes_untagged_assets_and_inactive_records_of_gone_assets() {
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     let err = stderr(&updated);
     assert!(
-        err.contains("warning: claude-code agent foo: no longer in src; removed\n")
-            && err.contains("warning: claude-code skill bar: no longer in src; removed\n")
+        err.contains("warning: claude-code agent foo: no longer in src\n  removed\n")
+            && err.contains("warning: claude-code skill bar: no longer in src\n  removed\n")
             && err.contains(
                 "done: 0 written, 1 deleted, 1 updated, 0 skipped, errors: 0, warnings: 2\n"
             ),
@@ -2486,7 +2495,7 @@ fn repo_set_ref_does_not_change_targets_until_update() {
     assert_eq!(
         stderr(&moved),
         format!(
-            "deployed in: {}; run cadep update <target>\n",
+            "deployed in: {}\n  run cadep update <target>\n",
             target_key(target.path())
         )
     );
@@ -2692,7 +2701,7 @@ fn deploy_with_an_unknown_kind_is_a_usage_error() {
         let deployed = env.run(&["deploy", "src", path_str(target.path()), pattern]);
         assert_eq!(code(&deployed), 2, "{pattern}");
         let message =
-            format!("invalid pattern '{pattern}': unknown kind '{kind}'; use agent or skill");
+            format!("invalid pattern '{pattern}': unknown kind '{kind}'\n  use agent or skill");
         assert!(
             stderr(&deployed).contains(&message),
             "{pattern}: {}",
@@ -2891,7 +2900,7 @@ fn deploy_from_a_url_with_an_invalid_derived_alias_fails_with_the_repo_add_hint(
     assert_eq!(code(&deployed), 1);
     let error = format!(
         "error: cannot register {} as bad_name: invalid alias: does not match \
-         ^[a-z0-9]+(-[a-z0-9]+)*$; run cadep repo add <alias> ",
+         ^[a-z0-9]+(-[a-z0-9]+)*$\n  run cadep repo add <alias> ",
         source.url()
     );
     assert!(stderr(&deployed).contains(&error), "{}", stderr(&deployed));
@@ -2918,7 +2927,7 @@ fn deploy_from_a_url_whose_derived_alias_is_in_use_fails_with_the_repo_add_hint(
     let deployed = env.run(&["deploy", &second.url(), path_str(target.path()), "review-*"]);
     assert_eq!(code(&deployed), 1);
     let error = format!(
-        "error: cannot register {} as review-src: alias already used by {}; \
+        "error: cannot register {} as review-src: alias already used by {}\n  \
          run cadep repo add <alias> ",
         second.url(),
         first.url()
@@ -2951,7 +2960,7 @@ fn deploy_from_a_url_without_a_repository_name_fails_before_git_runs() {
         assert!(
             stderr(&deployed).contains("error: cannot register ")
                 && stderr(&deployed)
-                    .contains(": no repository name in the URL; run cadep repo add <alias> "),
+                    .contains(": no repository name in the URL\n  run cadep repo add <alias> "),
             "{}",
             stderr(&deployed)
         );
@@ -3650,7 +3659,7 @@ fn assert_overlap_refused(output: &Output, source: &Path, target: &Path) {
         target_key(target)
     );
     let error = format!(
-        "error: cannot deploy {} into {}: the source folder is the target or contains it; \
+        "error: cannot deploy {} into {}: the source folder is the target or contains it\n  \
          use a source folder that does not contain the target\n",
         target_key(source),
         target_key(target)
@@ -3779,7 +3788,7 @@ fn update_of_a_folder_whose_snapshot_is_gone_and_changed_fails_for_the_record() 
     let updated = env.run(&["update", path_str(target.path())]);
     assert_eq!(code(&updated), 1);
     let error = format!(
-        "snapshot {lost} of {} is gone and the folder changed; run cadep repo fetch, then run cadep update --force or deploy again",
+        "snapshot {lost} of {} is gone and the folder changed\n  run cadep repo fetch\n  then run cadep update --force or deploy again",
         target_key(&folder)
     );
     assert!(stderr(&updated).contains(&error), "{}", stderr(&updated));
@@ -3874,7 +3883,7 @@ fn deploy_force_of_a_folder_inside_a_coding_agent_folder_fails_and_writes_nothin
 
         let deployed = env.run(&["deploy", alias, path_str(target.path()), "--force"]);
         let error = format!(
-            "error: cannot deploy {} into {}: the source folder is inside the coding agent folder {}; \
+            "error: cannot deploy {} into {}: the source folder is inside the coding agent folder {}\n  \
              use a source folder outside it\n",
             target_key(&folder),
             target_key(target.path()),

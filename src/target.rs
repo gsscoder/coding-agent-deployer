@@ -162,7 +162,7 @@ impl TargetDir {
         }
         if self.inspect(config, record)?.changed {
             bail!(
-                "changed file conflict: {} differs from commit {}; --force discards the changes",
+                "changed file conflict: {} differs from commit {}\n  --force discards the changes",
                 self.relative(&self.location(record)?).display(),
                 short(&record.commit)
             );
@@ -176,7 +176,7 @@ impl TargetDir {
         let location = self.location(record)?;
         if !force && location.symlink_metadata().is_ok() {
             bail!(
-                "untracked file conflict: {} exists; --force overwrites it",
+                "untracked file conflict: {} exists\n  --force overwrites it",
                 self.relative(&location).display()
             );
         }

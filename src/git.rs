@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::state::{short, target_key};
+use crate::state::{sample, short, target_key};
 
 /// Directory names that are never asset names; a snapshot skips them at any depth
 const IGNORED_DIRS: &[&str] = &[
@@ -26,8 +26,12 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 
 /// Error text for a ref on a folder source
-pub const NO_REF_ERROR: &str =
-    "a folder source has no ref; run git checkout in the folder to change the branch";
+pub fn no_ref_error() -> String {
+    format!(
+        "a folder source has no ref\n  run {} in the folder to change the branch",
+        sample("git checkout")
+    )
+}
 
 /// Scratch files of a snapshot, in the cache dir
 const SNAPSHOT_INDEX: &str = "cadep-snapshot.index";
@@ -133,7 +137,7 @@ pub fn ensure_cache(cache: &Path) -> Result<()> {
 pub fn fetch(cache: &Path, url: &str, git_ref: Option<&str>) -> Result<String> {
     if is_dir_source(url) {
         if git_ref.is_some() {
-            bail!(NO_REF_ERROR);
+            bail!(no_ref_error());
         }
         return snapshot(cache, Path::new(url));
     }
@@ -163,8 +167,12 @@ pub fn ensure_commit(cache: &Path, url: &str, commit: &str) -> Result<()> {
     if is_dir_source(url) {
         if !resnapshot_matches(cache, url, commit)? {
             bail!(
-                "snapshot {} of {url} is gone and the folder changed; run cadep repo fetch, then run cadep update --force or deploy again",
-                short(commit)
+                "snapshot {} of {url} is gone and the folder changed\n  \
+                 run {}\n  \
+                 then run {} or deploy again",
+                short(commit),
+                sample("cadep repo fetch"),
+                sample("cadep update --force")
             );
         }
         return Ok(());
@@ -204,7 +212,7 @@ pub fn snapshot(cache: &Path, dir: &Path) -> Result<String> {
         .with_context(|| format!("cannot read cache {}", cache.display()))?;
     if is_inside(&canonical_cache, &canonical_dir) {
         bail!(
-            "cannot snapshot {}: the source folder contains the cadep cache {}; use a source folder that does not contain it",
+            "cannot snapshot {}: the source folder contains the cadep cache {}\n  use a source folder that does not contain it",
             dir.display(),
             cache.display()
         );
@@ -419,7 +427,7 @@ fn run_with(cache: &Path, args: &[&str], setup: impl FnOnce(&mut Command)) -> Re
     command.arg("-C").arg(cache).args(args);
     setup(&mut command);
     command.output().map_err(|e| match e.kind() {
-        ErrorKind::NotFound => anyhow!("git not found on PATH; install git and retry"),
+        ErrorKind::NotFound => anyhow!("git not found on PATH\n  install git and retry"),
         _ => anyhow!(e).context(format!("cannot run git {}", command_text(args))),
     })
 }
@@ -756,7 +764,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "cannot snapshot {}: the source folder contains the cadep cache {}; use a source folder that does not contain it",
+                "cannot snapshot {}: the source folder contains the cadep cache {}\n  use a source folder that does not contain it",
                 dir.path().display(),
                 cache.display()
             )

@@ -169,7 +169,7 @@ pub fn set_ref(alias: &str, git_ref: &str) -> Result<ExitCode> {
     let index = alias_index(&config, alias)?;
     let repo = &mut config.repos[index];
     if git::is_dir_source(&repo.url) {
-        bail!(git::NO_REF_ERROR);
+        bail!(git::no_ref_error());
     }
     if repo.git_ref.as_deref().unwrap_or("HEAD") == git_ref {
         print_row(format_args!(
@@ -191,8 +191,9 @@ pub fn set_ref(alias: &str, git_ref: &str) -> Result<ExitCode> {
     let deployed_in = deployed_in(&config, alias);
     if old_commit != config.repos[index].commit && !deployed_in.is_empty() {
         eprintln!(
-            "deployed in: {}; run cadep update <target>",
-            deployed_in.join(", ")
+            "deployed in: {}\n  run {}",
+            deployed_in.join(", "),
+            state::sample("cadep update <target>")
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -205,7 +206,7 @@ pub fn remove(alias: &str) -> Result<ExitCode> {
     let deployed_in = deployed_in(&config, alias);
     if !deployed_in.is_empty() {
         bail!(
-            "alias `{alias}` is deployed in: {}; undeploy it first",
+            "alias `{alias}` is deployed in: {}\n  undeploy it first",
             deployed_in.join(", ")
         );
     }

@@ -60,8 +60,8 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
                     .map(|pattern| format!(" '{pattern}'"))
                     .collect();
                 new_assets.push(format!(
-                    "new assets in {alias}: run cadep deploy {alias} {}{quoted}",
-                    target.key
+                    "new assets in {alias}: run {}",
+                    state::sample(&format!("cadep deploy {alias} {}{quoted}", target.key))
                 ));
             }
             Ok(_) => {}
@@ -89,7 +89,7 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
                 } else {
                     report.updated();
                 }
-                let reason = format!("no longer in {}; removed", record.alias);
+                let reason = format!("no longer in {}\n  removed", record.alias);
                 report.warning(&subject, reason);
                 // the next record moved to `index`
                 continue;
