@@ -18,7 +18,7 @@ use state::Kind;
 
 /// Deploys coding agent assets (agents, skills) from git sources or local folders into target repositories
 #[derive(Parser)]
-#[command(name = "cadep", version)]
+#[command(name = "cadep", bin_name = "cadep", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -30,10 +30,12 @@ enum Command {
     #[command(subcommand)]
     Repo(RepoCommand),
     /// Deploy assets of a source (alias, URL, owner/repo, or path) into a target: all, or those
-    /// that match the patterns (quote the patterns); a source that is not registered is registered
+    /// that match the patterns (quote the patterns; an optional `<kind>:` prefix, agent or skill,
+    /// limits a pattern to that kind); a source that is not registered is registered
     Deploy {
         source: String,
         target: PathBuf,
+        #[arg(value_parser = parse_pattern)]
         patterns: Vec<String>,
         /// Override changed-file and untracked-file conflicts
         #[arg(long)]
@@ -113,6 +115,17 @@ fn parse_ref(git_ref: &str) -> Result<String, String> {
         ));
     }
     Ok(git_ref.to_owned())
+}
+
+fn parse_pattern(pattern: &str) -> Result<String, String> {
+    if let Some((prefix, _)) = pattern.split_once(':')
+        && <Kind as clap::ValueEnum>::from_str(prefix, true).is_err()
+    {
+        return Err(format!(
+            "invalid pattern '{pattern}': unknown kind '{prefix}'; use agent or skill"
+        ));
+    }
+    Ok(pattern.to_owned())
 }
 
 fn main() -> ExitCode {

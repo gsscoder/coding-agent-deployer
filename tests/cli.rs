@@ -2612,6 +2612,101 @@ fn deploy_with_a_pattern_selects_an_agent_and_a_skill_of_the_same_name() {
 }
 
 #[test]
+fn deploy_with_kind_patterns_selects_all_agents_or_all_skills() {
+    // a kind prefix deploys one kind of a source without listing its names
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    let claude = target.path().join(".claude");
+
+    let deployed = env.run(&["deploy", "src", dir, "agent:*"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(2, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(names(&claude), ["agents"]);
+    assert_eq!(names(&claude.join("agents")), ["lint.md", "review-a.md"]);
+    assert_eq!(record_keys(&env), ["agent lint src", "agent review-a src"]);
+
+    let deployed = env.run(&["deploy", "src", dir, "skill:*"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(2, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(names(&claude.join("skills")), ["lint", "review-b"]);
+    assert_eq!(
+        record_keys(&env),
+        [
+            "agent lint src",
+            "agent review-a src",
+            "skill lint src",
+            "skill review-b src"
+        ]
+    );
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "src": ["agent:*", "skill:*"] })
+    );
+}
+
+#[test]
+fn deploy_with_a_kind_pattern_selects_only_that_kind_of_a_shared_name() {
+    // the kind prefix tells apart an agent and a skill of the same name; the prefix has no case
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    let claude = target.path().join(".claude");
+
+    let deployed = env.run(&["deploy", "src", dir, "skill:lint"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert_eq!(names(&claude), ["skills"]);
+    assert_eq!(names(&claude.join("skills")), ["lint"]);
+    assert_eq!(record_keys(&env), ["skill lint src"]);
+
+    let deployed = env.run(&["deploy", "src", dir, "Agent:lint"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(1, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(names(&claude.join("agents")), ["lint.md"]);
+    assert_eq!(record_keys(&env), ["skill lint src", "agent lint src"]);
+}
+
+#[test]
+fn deploy_with_an_unknown_kind_is_a_usage_error() {
+    // a typo in the kind must not fall back to a plain glob that silently matches nothing
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+    let config = env.config_json();
+
+    for (pattern, kind) in [("agents:*", "agents"), ("foo:bar", "foo")] {
+        let deployed = env.run(&["deploy", "src", path_str(target.path()), pattern]);
+        assert_eq!(code(&deployed), 2, "{pattern}");
+        let message =
+            format!("invalid pattern '{pattern}': unknown kind '{kind}'; use agent or skill");
+        assert!(
+            stderr(&deployed).contains(&message),
+            "{pattern}: {}",
+            stderr(&deployed)
+        );
+        assert!(
+            names(&target.path().join(".claude")).is_empty(),
+            "{pattern}"
+        );
+        assert_eq!(env.config_json(), config, "{pattern}");
+    }
+}
+
+#[test]
 fn deploy_with_a_pattern_that_matches_nothing_fails_but_the_other_patterns_still_write() {
     // one bad pattern is a counted error, not a stop; it is not stored in `picks`
     let env = Env::new();
@@ -2977,6 +3072,52 @@ fn update_with_a_pick_suggests_only_new_assets_that_match_its_patterns() {
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     let suggestion = format!(
         "new assets in src: run cadep deploy src {} 'review-*' 'lint'\n",
+        target_key(target.path())
+    );
+    assert!(
+        stderr(&updated).contains(&suggestion),
+        "{}",
+        stderr(&updated)
+    );
+}
+
+#[test]
+fn update_with_a_kind_pick_suggests_only_new_assets_of_that_kind() {
+    // a stored kind pattern is read with the deploy rule: a new skill is not a new agent
+    let env = Env::new();
+    let (source, _) = pick_source(&env);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    assert_eq!(code(&env.run(&["deploy", "src", dir, "agent:*"])), 0);
+    source.commit(
+        &[(
+            "skills/other/SKILL.md",
+            b"---\nname: other\ndescription: does other\n---\n",
+        )],
+        &[],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert!(
+        !stderr(&updated).contains("new assets"),
+        "{}",
+        stderr(&updated)
+    );
+
+    source.commit(
+        &[(
+            "agents/other.md",
+            b"---\nname: other\ndescription: does other\n---\n",
+        )],
+        &[],
+    );
+    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let suggestion = format!(
+        "new assets in src: run cadep deploy src {} 'agent:*'\n",
         target_key(target.path())
     );
     assert!(

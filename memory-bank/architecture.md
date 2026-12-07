@@ -15,13 +15,13 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 ## Module Map
 | File | Layer | Owns |
 |---|---|---|
-| `src/main.rs` | CLI | `clap` derive types `Cli`, `Command`, `RepoCommand`, `Switch`; dispatch; top-level `error: …` print |
+| `src/main.rs` | CLI | `clap` derive types `Cli`, `Command`, `RepoCommand`, `Switch`; dispatch; `parse_pattern` (kind prefix check of `deploy` patterns); top-level `error: …` print |
 | `src/state.rs` | Config | serde types `Config`, `RepoEntry`, `Target` (with `picks`), `Record`, `Scan`, `Asset`, `Kind`; env overrides and paths; `cache_key`, `target_key`; `write_json` (temp + rename); `short` |
 | `src/git.rs` | Source access | `expand_shorthand` (existing local dir → canonical path), `same_url`, `is_dir_source`, `is_inside`, `ensure_cache`, `fetch`, `ensure_commit`, `snapshot` (folder → commit; `IGNORED_DIRS`, `add_files`, `hash_file`, `commit_index_info`, `SNAPSHOT_IDENTITY`), `list_tree` (`Tree`), `read_blob`; git-missing error |
 | `src/agents.rs` | Coding agent profiles | `Profile`, static `PROFILES`; name pattern and `check_name`; `is_windows_reserved`; `Frontmatter` key scanner; Claude Code agent check |
 | `src/scan.rs` | Discovery | `scan(tree, read)`: skill roots, agent candidates, validation, tags, non-UTF-8 paths, duplicates, skill file path safety |
 | `src/repo.rs` | Commands | `repo add/list/show/fetch/set-ref/remove` (`repo list` ref column `-` for a folder source); `scan_for(url, commit)`: scan cache hit or rescan; pub `fetch_scan`: fetch and scan, also used by `deploy` for implicit registration; shared function for the `added …` summary of `repo add` and `deploy` |
-| `src/target.rs` | Target core | `TargetDir`, `Report`, `FileState`; target resolution, home refusal, header and summary; location, change detection, conflicts, guarded write and delete; `matches_pattern`; `source`, `subject` |
+| `src/target.rs` | Target core | `TargetDir`, `Report`, `FileState`; target resolution, home refusal, header and summary; location, change detection, conflicts, guarded write and delete; `matches_pattern`, `matches_asset` (`[<kind>:]<pattern>`, unknown kind matches nothing); `source`, `subject` |
 | `src/deploy.rs` | Commands | `deploy` (`--replace` takeover in `check_deploy`, source resolution, folder source refusals `check_folder_source` and `agent_folder_holding`, implicit registration, pattern plan, `picks` upkeep), `undeploy`, `list`; pure pattern classification function |
 | `src/set_asset.rs` | Commands | `set-asset`: script plan, interactive `dialoguer::MultiSelect` list, pure `interactive_plan` |
 | `src/update.rs` | Commands | `update`: per-record `plan` → `Step`, `apply` → `Applied`, new-asset hint (filtered by `picks`) |
@@ -78,12 +78,12 @@ main
 - Refusals, `check_folder_source` on the resolved URL (registered or new), after resolution and before `scan_for` or any fetch; only for a folder source; no `force` argument; an `Err` is a counted error after the header: the target (`TargetDir::key`) is or is inside the source folder (`git::is_inside`); the source folder is, or is inside, a present coding agent folder of the target (`agent_folder_holding`)
 - Registered source: `scan_for` at `repos[].commit`, no fetch
 - New source (implicit registration): derive and check the alias (config unchanged on error) → `repo::fetch_scan` at remote HEAD → `RepoEntry` pushed into `config.repos` just before the first `Config::save` → `added …` summary from the shared `repo` function after that save; a run that writes nothing leaves the config unchanged
-- Pattern plan: a pure classification function in `deploy.rs` maps (scan assets, present coding agent ids, patterns) to one case per pattern, all before any write: selected / only absent coding agent folders (`missing_folder_error`, stop before any change) / only invalid (counted error per asset) / no match (counted error); selection = union of selected matches
+- Pattern plan: a pure classification function in `deploy.rs` maps (scan assets, present coding agent ids, patterns) to one case per pattern (`matches_asset`: an optional kind prefix limits the pattern to agents or skills), all before any write: selected / only absent coding agent folders (`missing_folder_error`, stop before any change) / only invalid (counted error per asset) / no match (counted error); selection = union of selected matches
 - Selected assets go through the existing per-asset loop (`check_deploy`, `materialize`); no patterns = all assets
 - `check_deploy` → `Deploy::Skip` (record of the same alias) | `Deploy::Write { replaces }`; a record with the same key from another alias: error with a `--replace` hint, also with `--force`; with `--replace`: `check_unchanged` on the old record, `check_untracked` when the old record is inactive, then `replaces = Some(index)`
 - Replace: `materialize`, then `std::mem::replace` of the record at the same index (new alias, commit, `active`), save, one `Report::warning` per replaced record; the old alias keeps its other records; its `picks` entry goes when no record is left (`Config::save`)
 - `Target.picks` change (decided from the alias state in the target before the loop) is saved with the first written record; `Config::save` removes entries left without records
-- `update::has_new_assets`: with a `picks` entry for the alias, only assets whose name matches its patterns; still compares against records of all aliases
+- `update::has_new_assets`: with a `picks` entry for the alias, only assets that match its patterns (`matches_asset`, kind prefix included); still compares against records of all aliases
 ### Asset files (`target.rs`)
 - `read_asset`: `ensure_cache` + `ensure_commit` (fetches a pinned commit absent from the cache) → `list_tree` → blobs → `AssetFiles::Agent(Blob)` | `AssetFiles::Skill(BTreeMap<relative path, Blob>)`
 - `inspect` → `detect`: byte compare per file; skill also walks the directory for extra files (`has_extra_file`); inactive record = no flags, no source access
@@ -129,7 +129,7 @@ main
 - `anyhow` everywhere; context strings name the path or command
 - `main`: `Err` before a header → `error: <reason>`, exit 1
 - Target command: `Report::finish` → exit 1 when `errors > 0`, else 0
-- Exit 2: `clap` usage errors (`<on|off>` without a pattern via `requires = "patterns"`); interactive `set-asset` without a terminal on stdin and stdout (`set_asset::run`, before target resolution)
+- Exit 2: `clap` usage errors (`<on|off>` without a pattern via `requires = "patterns"`; unknown kind prefix in a `deploy` pattern via `parse_pattern`); interactive `set-asset` without a terminal on stdin and stdout (`set_asset::run`, before target resolution)
 - Folder source errors are `bail!` in `git` and `deploy`: ref on a folder, cache inside the folder, unreadable file, non-UTF-8 file name, gone snapshot, deploy refusals; in `repo fetch` they print as `error: <alias>: …` and set exit 1; the deploy refusals print after the header and count as one error
 - Missing `git`: `git::run` maps `NotFound` to `git not found on PATH`
 

@@ -7,7 +7,7 @@ use crate::agents::matches_name_pattern;
 use crate::git;
 use crate::repo;
 use crate::state::{self, Asset, Config, Record, RepoEntry, Target, short};
-use crate::target::{Report, TargetDir, matches_pattern, subject};
+use crate::target::{Report, TargetDir, matches_asset, subject};
 
 /// Hint of the registration errors of a new source
 const REPO_ADD_HINT: &str = "run cadep repo add <alias> <url>";
@@ -78,7 +78,7 @@ fn deploy_assets(
         patterns.is_empty()
             || selecting
                 .iter()
-                .any(|pattern| matches_pattern(pattern, &asset.name))
+                .any(|pattern| matches_asset(pattern, asset.kind, &asset.name))
     };
     for profile in &target.coding_agents {
         let mut tagged = scan
@@ -232,7 +232,7 @@ fn classify<'a>(assets: &'a [Asset], present: &[&str], pattern: &str) -> Pattern
         assets
             .iter()
             // valid names are lowercase; an invalid name keeps the case of the source
-            .filter(|asset| matches_pattern(pattern, &asset.name.to_lowercase()))
+            .filter(|asset| matches_asset(pattern, asset.kind, &asset.name.to_lowercase()))
     };
     // only valid assets have tags
     let for_present = |asset: &Asset| asset.tags.iter().any(|tag| present.contains(&tag.as_str()));

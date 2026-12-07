@@ -375,6 +375,18 @@ pub fn matches_pattern(pattern: &str, name: &str) -> bool {
     glob(&pattern, &name)
 }
 
+/// Spec "Pattern" with an optional kind prefix: `[<kind>:]<pattern>`; all text before the first
+/// `:` is the kind, case-insensitive; an unknown kind matches nothing
+pub fn matches_asset(pattern: &str, kind: Kind, name: &str) -> bool {
+    match pattern.split_once(':') {
+        Some((prefix, rest)) => {
+            <Kind as clap::ValueEnum>::from_str(prefix, true).is_ok_and(|parsed| parsed == kind)
+                && matches_pattern(rest, name)
+        }
+        None => matches_pattern(pattern, name),
+    }
+}
+
 // ponytail: backtracking is exponential in the count of `*`; fine for names of at most 64
 // characters and hand-typed patterns; switch to a two-pointer wildcard match if it ever matters
 fn glob(pattern: &[char], name: &[char]) -> bool {
@@ -669,6 +681,25 @@ mod tests {
             ("ask", "task", false),
         ] {
             assert_eq!(matches_pattern(pattern, name), expected, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn pattern_with_a_kind_matches_only_that_kind() {
+        for (pattern, kind, name, expected) in [
+            ("agent:*", Kind::Agent, "review", true),
+            ("agent:*", Kind::Skill, "review", false),
+            ("SKILL:re*", Kind::Skill, "review", true),
+            ("review", Kind::Agent, "review", true),
+            ("review", Kind::Skill, "review", true),
+            ("agents:*", Kind::Agent, "review", false),
+            ("agent:task-*", Kind::Agent, "task-builder", true),
+        ] {
+            assert_eq!(
+                matches_asset(pattern, kind, name),
+                expected,
+                "{pattern} {kind} {name}"
+            );
         }
     }
 

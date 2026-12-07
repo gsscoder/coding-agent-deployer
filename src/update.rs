@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 
 use crate::repo;
-use crate::state::{self, Config, Record, RepoEntry, Scan};
+use crate::state::{self, Asset, Config, Record, RepoEntry, Scan};
 use crate::target::{self, Report, TargetDir};
 
 pub fn run(target: &Path, force: bool) -> Result<ExitCode> {
@@ -216,29 +216,29 @@ fn apply(
 fn selects(target: &TargetDir, scan: &Scan, pattern: &str) -> bool {
     scan.assets.iter().any(|asset| {
         asset.tags.iter().any(|tag| target.has_coding_agent(tag))
-            && target::matches_pattern(pattern, &asset.name)
+            && target::matches_asset(pattern, asset.kind, &asset.name)
     })
 }
 
 /// True when `scan` has an asset tagged for a coding agent present in `target` that has no
-/// record there; with the `patterns` of a `picks` entry, only assets whose name matches one
+/// record there; with the `patterns` of a `picks` entry, only assets that match one
 fn has_new_assets(
     target: &TargetDir,
     records: &[Record],
     scan: &Scan,
     patterns: Option<&[String]>,
 ) -> bool {
-    let picked = |name: &str| {
+    let picked = |asset: &Asset| {
         patterns.is_none_or(|patterns| {
             patterns
                 .iter()
-                .any(|pattern| target::matches_pattern(pattern, name))
+                .any(|pattern| target::matches_asset(pattern, asset.kind, &asset.name))
         })
     };
     target.coding_agents.iter().any(|profile| {
         scan.assets.iter().any(|asset| {
             asset.tags.iter().any(|tag| tag == profile.id)
-                && picked(&asset.name)
+                && picked(asset)
                 && !records.iter().any(|record| {
                     record.coding_agent == profile.id
                         && record.kind == asset.kind

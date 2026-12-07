@@ -1,6 +1,6 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-0.1.8-blue)
+![version](https://img.shields.io/badge/version-0.1.15-blue)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
@@ -125,7 +125,7 @@ cadep undeploy cc-agents .
 | `cadep repo fetch [<alias>]` | Fetch one source, or all sources; read a local folder again. Projects do not change until you run `update` |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Projects do not change until you run `update`. Not for a local folder |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <source> <target> [<pattern>...] [--force] [--replace]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over |
+| `cadep deploy <source> <target> [[<kind>:]<pattern>...] [--force] [--replace]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing` |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
@@ -150,7 +150,9 @@ There is no `--dry-run`. You can always restore deployed files from their source
 
 `deploy` also takes patterns:
 
-- One pattern can match an agent and a skill with the same name; `deploy` copies both
+- A pattern can start with `agent:` or `skill:`. Then it matches only assets of that kind: `agent:*` matches all agents, `skill:*` matches all skills. The prefix is not case-sensitive
+- A pattern without a prefix matches both kinds. When an agent and a skill have the same name, `deploy` copies both; use `skill:<name>` or `agent:<name>` to copy only one
+- An unknown kind, such as `agents:*`, is a usage error (exit code 2)
 - A pattern that matches no asset, or only invalid assets, is an error. `deploy` still copies the assets of the other patterns
 - A pattern that matches only assets for a coding agent whose folder is not in the project stops `deploy` before any change
 - `deploy` without patterns copies all assets of the source, and `update` then reports all new assets again
@@ -159,7 +161,10 @@ Always put patterns in quotes. Shells such as bash expand `*` and `?` against th
 
 ```
 cadep set-asset agent . off 'test-*' 'task-?'
+cadep deploy <source> . 'agent:*' 'skill:review-*'
 ```
+
+`set-asset` does not take the prefix; it has the `<kind>` argument.
 
 ## Interactive mode
 
