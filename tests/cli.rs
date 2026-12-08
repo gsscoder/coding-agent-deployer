@@ -3900,3 +3900,61 @@ fn deploy_force_of_a_folder_inside_a_coding_agent_folder_fails_and_writes_nothin
     assert_eq!(names(&agent_folder), ["agents", "skills", "skills-src"]);
     assert_eq!(names(&agent_folder.join("skills")), ["bar"]);
 }
+
+// hidden paths: discovery ignores assets below a hidden directory
+
+const SKILL_HANDOFF: &[u8] = b"---\nname: handoff\ndescription: does handoff\n---\n";
+
+/// Files of a source with skill `handoff` and a same-named copy below the hidden `.claude` dir
+fn hidden_copy_files() -> [(&'static str, &'static [u8]); 2] {
+    [
+        ("skills/workflow/handoff/SKILL.md", SKILL_HANDOFF),
+        (".claude/skills/handoff/SKILL.md", SKILL_HANDOFF),
+    ]
+}
+
+/// Registers `location` as `alias`, deploys `skill:handoff` into a claude target, and checks
+/// that nothing is reported as an error and the skill is written once
+fn assert_hidden_copy_is_ignored(alias: &str, location: &str) {
+    let env = Env::new();
+    let added = env.run(&["repo", "add", alias, location]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    assert!(
+        stderr(&added).contains("skills=1 claude-code=0 invalid=0"),
+        "{}",
+        stderr(&added)
+    );
+    let target = claude_target();
+
+    let deployed = env.run(&["deploy", alias, path_str(target.path()), "skill:handoff"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(1, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    let skills = target.path().join(".claude").join("skills");
+    assert_eq!(names(&skills), ["handoff"]);
+    assert!(skills.join("handoff").join("SKILL.md").is_file());
+}
+
+#[test]
+fn git_source_ignores_a_skill_below_a_hidden_directory() {
+    let source = common::Source::new();
+    source.commit(&hidden_copy_files(), &[]);
+    assert_hidden_copy_is_ignored("src", &source.url());
+}
+
+#[test]
+fn folder_source_ignores_a_skill_below_a_hidden_directory() {
+    let source = common::Source::new();
+    source.commit(&hidden_copy_files(), &[]);
+    assert_hidden_copy_is_ignored("src", &source.path());
+}
+
+#[test]
+fn folder_source_with_a_hidden_root_name_still_discovers_its_skills() {
+    let source = common::Source::named(".hidden-src");
+    source.commit(&hidden_copy_files(), &[]);
+    assert_hidden_copy_is_ignored("src", &source.path());
+}

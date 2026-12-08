@@ -73,6 +73,7 @@ fn skill_roots<'a>(paths: &[&'a str]) -> Vec<&'a str> {
     let all: Vec<&str> = paths
         .iter()
         .filter_map(|path| path.strip_suffix("/SKILL.md"))
+        .filter(|root| !is_hidden_dir(root))
         .collect();
     let mut roots: Vec<&str> = all
         .iter()
@@ -82,6 +83,11 @@ fn skill_roots<'a>(paths: &[&'a str]) -> Vec<&'a str> {
     roots.sort_unstable();
     roots.dedup();
     roots
+}
+
+/// A directory path with a component that starts with `.`
+fn is_hidden_dir(dir: &str) -> bool {
+    dir.split('/').any(|component| component.starts_with('.'))
 }
 
 fn is_inside(path: &str, dir: &str) -> bool {
@@ -163,12 +169,13 @@ fn is_safe_component(component: &str) -> bool {
         && !is_windows_reserved(component)
 }
 
-/// A `.md` blob below a directory named `agents`, outside every skill root
+/// A `.md` blob below a directory named `agents`, outside every skill root and hidden directory
 fn is_agent_candidate(path: &str, skill_roots: &[&str]) -> bool {
     let Some((dir, _)) = path.rsplit_once('/') else {
         return false;
     };
     path.ends_with(".md")
+        && !is_hidden_dir(dir)
         && dir.split('/').any(|component| component == "agents")
         && !skill_roots.iter().any(|root| is_inside(path, root))
 }
@@ -466,6 +473,39 @@ mod tests {
             ("skills/foo/agents/helper.md", &agent_md),
         ]);
         assert_eq!(assets, [asset(Kind::Skill, "foo", "skills/foo", None)]);
+    }
+
+    #[test]
+    fn hidden_directories_are_ignored() {
+        let (skill_md, agent_md) = (md("x"), md("a"));
+        let files = [
+            (".claude/skills/x/SKILL.md", skill_md.as_str()),
+            (".claude/agents/a.md", agent_md.as_str()),
+            ("agents/.hidden/a.md", agent_md.as_str()),
+        ];
+        let non_utf8 = [
+            ".claude/skills/b\u{FFFD}d/SKILL.md",
+            ".claude/agents/b\u{FFFD}.md",
+        ];
+        assert_eq!(run_with_non_utf8(&files, &non_utf8), []);
+    }
+
+    #[test]
+    fn hidden_copy_does_not_duplicate_skill() {
+        let skill_md = md("handoff");
+        let assets = run(&[
+            ("skills/workflow/handoff/SKILL.md", &skill_md),
+            (".claude/skills/handoff/SKILL.md", &skill_md),
+        ]);
+        assert_eq!(
+            assets,
+            [asset(
+                Kind::Skill,
+                "handoff",
+                "skills/workflow/handoff",
+                None
+            )]
+        );
     }
 
     #[test]

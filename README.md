@@ -1,6 +1,6 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-0.1.15-blue)
+![version](https://img.shields.io/badge/version-0.1.21-blue)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
