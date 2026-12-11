@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::iter;
 use std::mem;
 use std::path::Path;
@@ -62,7 +62,8 @@ pub fn added_message(alias: &str, scan: &Scan) -> String {
     )
 }
 
-/// Row per alias: alias, url, ref, short commit, valid skill count and agent count per coding agent
+/// Row per alias: alias, url, ref, short commit, valid skill count and agent count per coding agent;
+/// tab-separated, or aligned in columns on a terminal
 pub fn list() -> Result<ExitCode> {
     let config = Config::load(&state::config_path()?)?;
     if config.repos.is_empty() {
@@ -70,30 +71,85 @@ pub fn list() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let mut code = ExitCode::SUCCESS;
-    for repo in &config.repos {
-        let counts = match scan_for(&repo.url, &repo.commit) {
+    let counts: Vec<String> = config
+        .repos
+        .iter()
+        .map(|repo| match scan_for(&repo.url, &repo.commit) {
             Ok(scan) => valid_counts(&scan.assets),
             Err(e) => {
                 eprintln!("{}", target::error_line(format!("{}: {e:#}", repo.alias)));
                 code = ExitCode::FAILURE;
                 String::new()
             }
-        };
-        // a folder source has no ref
-        let default_ref = if git::is_dir_source(&repo.url) {
-            "-"
-        } else {
-            "HEAD"
-        };
-        print_row(format_args!(
-            "{}\t{}\t{}\t{}\t{counts}",
-            repo.alias,
-            repo.url,
-            repo.git_ref.as_deref().unwrap_or(default_ref),
-            short(&repo.commit)
-        ))?;
+        })
+        .collect();
+    let rows: Vec<_> = config
+        .repos
+        .iter()
+        .zip(&counts)
+        .map(|(repo, counts)| {
+            // a folder source has no ref
+            let default_ref = if git::is_dir_source(&repo.url) {
+                "-"
+            } else {
+                "HEAD"
+            };
+            [
+                repo.alias.as_str(),
+                repo.url.as_str(),
+                repo.git_ref.as_deref().unwrap_or(default_ref),
+                short(&repo.commit),
+                counts.as_str(),
+            ]
+        })
+        .collect();
+    if io::stdout().is_terminal() {
+        for row in aligned(&rows, dialoguer::console::colors_enabled()) {
+            print_row(format_args!("{row}"))?;
+        }
+    } else {
+        for row in &rows {
+            print_row(format_args!("{}", row.join("\t")))?;
+        }
     }
     Ok(code)
+}
+
+/// Rows of `list` padded to columns; `skills=<n>` is padded too, so the agent counts line up.
+/// `color` paints ref and commit as `git log` does: cyan and yellow
+fn aligned(rows: &[[&str; 5]], color: bool) -> Vec<String> {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|&[alias, url, git_ref, commit, counts]| {
+            let (skills, agents) = counts.split_once(' ').unwrap_or((counts, ""));
+            [alias, url, git_ref, commit, skills, agents]
+        })
+        .collect();
+    let widths: [usize; 6] = std::array::from_fn(|i| {
+        rows.iter()
+            .map(|row| row[i].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    rows.iter()
+        .map(|row| {
+            let line: String = row
+                .iter()
+                .zip(widths)
+                .enumerate()
+                .map(|(i, (cell, width))| {
+                    // padded apart from the cell: escape codes must not count as width
+                    let pad = width - cell.chars().count() + 1;
+                    match i {
+                        2 if color => format!("\x1b[36m{cell}\x1b[39m{:pad$}", ""),
+                        3 if color => format!("\x1b[33m{cell}\x1b[39m{:pad$}", ""),
+                        _ => format!("{cell}{:pad$}", ""),
+                    }
+                })
+                .collect();
+            line.trim_end().to_owned()
+        })
+        .collect()
 }
 
 /// Row per asset: kind, name, tags, path; tags are empty for a skill, which does not depend on a
@@ -298,5 +354,29 @@ fn ignore_missing(result: io::Result<()>, path: &Path) -> Result<()> {
             Err(e).with_context(|| format!("cannot delete {}", path.display()))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_pads_each_column_to_its_longest_value() {
+        let rows = [
+            ["a", "url", "-", "1234567", "skills=7 claude-code=2"],
+            ["long", "u", "HEAD", "89abcde", "skills=40 claude-code=0"],
+        ];
+        assert_eq!(
+            aligned(&rows, false),
+            [
+                "a    url -    1234567 skills=7  claude-code=2",
+                "long u   HEAD 89abcde skills=40 claude-code=0",
+            ]
+        );
+        assert_eq!(
+            aligned(&rows, true)[0],
+            "a    url \x1b[36m-\x1b[39m    \x1b[33m1234567\x1b[39m skills=7  claude-code=2"
+        );
     }
 }
