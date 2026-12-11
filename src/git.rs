@@ -168,10 +168,8 @@ pub fn ensure_commit(cache: &Path, url: &str, commit: &str) -> Result<()> {
         if !resnapshot_matches(cache, url, commit)? {
             bail!(
                 "snapshot {} of {url} is gone and the folder changed\n  \
-                 run {}\n  \
-                 then run {} or deploy again",
+                 run {}",
                 short(commit),
-                sample("cadep repo fetch"),
                 sample("cadep update --force")
             );
         }

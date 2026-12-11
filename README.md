@@ -1,6 +1,6 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-0.1.21-blue)
+![version](https://img.shields.io/badge/version-0.1.26-blue)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
@@ -61,8 +61,8 @@ cadep set-asset skill . off '*'
 cadep set-asset skill . on 'review-*'
 cadep set-asset agent .              # interactive list
 
-# 4. get a newer version of the source, then move the project to it
-cadep repo fetch cc-agents
+# 4. fetch the sources of the project and move it to their newest commits
+#    (also writes missing files of assets that are on again)
 cadep update .
 
 # 5. remove all assets of the source from the project
@@ -105,8 +105,7 @@ cadep list .
 # change the agents in an interactive list (Space checks, Enter confirms, Esc cancels)
 cadep set-asset agent .
 
-# later: get a newer commit of the source and move the project to it
-cadep repo fetch cc-agents
+# later: fetch the source and move the project to its newest commit
 cadep update .
 
 # remove all assets of the source from the project
@@ -122,15 +121,14 @@ cadep undeploy cc-agents .
 | `cadep repo add <alias> <url> [--ref <ref>]` | Register a source, fetch it, and scan it. `<url>` is a URL, `owner/repo`, or a local folder. Without `--ref`, `cadep` uses the remote HEAD. A local folder has no ref: `--ref` is an error |
 | `cadep repo list` | List the registered sources: alias, URL or folder path, ref (`-` for a local folder), commit, skill count and agent count per coding agent |
 | `cadep repo show <alias>` | List the assets of a source; invalid assets show the reason |
-| `cadep repo fetch [<alias>]` | Fetch one source, or all sources; read a local folder again. Projects do not change until you run `update` |
-| `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Projects do not change until you run `update`. Not for a local folder |
+| `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Use it to pin a tag or a commit SHA. Projects do not change until you run `update`. Not for a local folder |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <source> <target> [[<kind>:]<pattern>...] [--force] [--replace]` | Copy the assets of the source into the target: all of them, or only the assets whose names match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over |
+| `cadep deploy <source> <target> [[<kind>:]<pattern>...] [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets whose names match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias, separated by tabs. Skipped assets and errors get no row |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing` |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
 | `cadep set-asset <kind> <target> <on\|off> <pattern>... [--force]` | Turn on or off the assets of one kind whose names match the patterns |
-| `cadep update <target> [--force]` | Move the tracked assets to the last fetched commit of their source. Assets that are gone from the source are removed, with a warning. New assets in the source are reported, not added; after a `deploy` with patterns, only new assets that match those patterns |
+| `cadep update <target> [--force]` | Fetch each source that has tracked assets in the target, once per run, and move those assets to the fetched commit. Prints one row per source (the alias with the old and new short commit, or `up to date`), then one row per changed asset (`written`, `repinned`, `removed`, `restored`, or `overwritten`). `update` also checks the files of each asset that is on and whose commit did not move: it writes missing files again (`restored`). When you changed files, also when others are missing, it prints a warning and skips the asset; the exit code stays 0. With `--force`, it writes the asset again (`overwritten`). Assets that are off, or whose coding agent folder is deleted, are not checked. When the fetch of a source fails, each of its assets is an error and the other sources continue. Assets that are gone from the source are removed, with a warning. New assets in the source are reported, not added; after a `deploy` with patterns, only new assets that match those patterns |
 
 `--force` overrides only two conflicts:
 
@@ -191,9 +189,9 @@ cadep deploy my-assets .
 - A file that `cadep` cannot read, or a file name that is not valid UTF-8, stops the scan with an error
 - `cadep` never writes into the source folder. It keeps a copy in the source cache. The source cache must not be inside the folder; if it is, `cadep` stops with an error
 - A local folder has no ref. `--ref` and `repo set-ref <alias> <ref>` fail, also for `HEAD`. `repo list` shows `-` as ref. To change the branch, run `git checkout` in the folder
-- `cadep` reads the folder when you run `repo add`, `repo fetch`, or the first `deploy` of a new source. Later changes in the folder reach your projects only after `cadep repo fetch <alias>` and then `cadep update <target>`
-- `repo fetch` prints `up to date` when the contents of the folder did not change
-- If the cache is deleted, `cadep` reads the folder again. When the folder did not change, work continues. When it changed, `cadep` stops with an error; run `cadep repo fetch <alias>`, then `cadep update <target> --force`
+- `cadep` reads the folder when you run `repo add`, `deploy`, or `update`. Later changes in the folder reach your projects with `cadep update <target>`
+- `update` prints `up to date` for the source when the contents of the folder did not change
+- If the cache is deleted, `cadep` reads the folder again. When the folder did not change, work continues. When it changed, `cadep` stops with an error; run `cadep update <target> --force`
 
 ## Where state lives
 
@@ -210,7 +208,7 @@ cadep deploy my-assets .
 - `CADEP_HOME_DIR` replaces the home directory
 - The overrides are for test isolation
 - You can delete the cache; `cadep` builds it again. Do not delete the config: it is the only record of your tracked assets
-- Run one `cadep` process at a time. There is no lock
+- Only one `cadep` command works at a time. Other commands wait for the lock file `cadep.lock` next to the config
 
 ## Supported coding agents
 

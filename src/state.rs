@@ -180,6 +180,25 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(dir.join("cadep.json"))
 }
 
+/// Takes the exclusive lock of the config and the source cache; waits while another process holds
+/// it. The lock lasts as long as the returned file
+// ponytail: one global lock; per-source locks if throughput matters
+pub fn lock() -> Result<fs::File> {
+    let path = config_path()?.with_extension("lock");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("cannot lock {}", path.display()))?;
+    Ok(file)
+}
+
 /// Bare repo cache of a source URL.
 pub fn source_cache_path(url: &str) -> Result<PathBuf> {
     Ok(repos_cache_dir()?.join(format!("{}.git", cache_key(url))))

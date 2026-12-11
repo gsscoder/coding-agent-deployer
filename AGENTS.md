@@ -3,7 +3,6 @@
 ## Project Brief
 CLI `cadep` that deploys coding agent assets (agents, skills) from git sources into target repositories, and tracks them.
 Flow: register a source (alias) → deploy its assets into a target → turn assets on/off, update or undeploy them.
-Concepts in `.agent-files/bootstrap/intent.md`, tech decisions in `.agent-files/bootstrap/spec.md`, implementation plan in `.agent-files/bootstrap/plan.md`.
 
 ## Core Technologies
 Rust 2024 (latest stable, pinned with `rust-version`), one executable, synchronous code only, no async runtime.
@@ -18,13 +17,12 @@ Coding agents: Claude Code only (`claude-code`). Platforms: Windows and Linux.
 - Coding agent profiles — static table: coding agent folder, agent and skill locations, agent check, reload hint
 - Target operations — deploy, undeploy, list, set-asset, update; change detection, path safety, atomic writes
 - CLI — `clap` commands, header, output rows, summary and exit codes
-- `.agent-files/bootstrap` — intent, spec, plan
 
 ## Architecture
 `cadep` runs as one synchronous process; `git` does all network access and authentication:
 - Register — `repo add` creates the source cache, fetches and scans; on failure the config does not change
-- Fetch — `repo fetch` moves `repos[].commit`; targets change only with `update`
-- Deploy — writes the assets tagged for each coding agent present in the target, at the pinned commit; one record per asset
+- Fetch — `update` and `deploy` fetch their sources and move `repos[].commit`; a failed fetch is an error, with no fallback to the old commit; records already deployed move only with `update`
+- Deploy — writes the assets tagged for each coding agent present in the target, at the fetched commit; one record per asset
 - Toggle — `set-asset` turns records on (write files) or off (delete files); script mode with patterns or interactive multi-select
 - Conflicts — changed files and untracked files block an operation unless `--force`; path safety, home refusal and a missing coding agent folder are never overridden
 - State — metadata is central, never in the target; `cadep` never changes git state of a target; JSON writes are temp file + rename; config saved after each asset operation

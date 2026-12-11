@@ -161,13 +161,18 @@ impl TargetDir {
             return Ok(());
         }
         if self.inspect(config, record)?.changed {
-            bail!(
-                "changed file conflict: {} differs from commit {}\n  --force discards the changes",
-                self.relative(&self.location(record)?).display(),
-                short(&record.commit)
-            );
+            bail!(self.changed_conflict(record)?);
         }
         Ok(())
+    }
+
+    /// Message of the changed-file conflict of `record`
+    pub fn changed_conflict(&self, record: &Record) -> Result<String> {
+        Ok(format!(
+            "changed file conflict: {} differs from commit {}\n  --force discards the changes",
+            self.relative(&self.location(record)?).display(),
+            short(&record.commit)
+        ))
     }
 
     /// Untracked file conflict: error when a file exists at the location of `record`, unless
@@ -475,6 +480,11 @@ fn detect(location: &Path, files: &AssetFiles) -> Result<FileState> {
     match files {
         AssetFiles::Agent(blob) => compare(location, blob, &mut state)?,
         AssetFiles::Skill(files) => {
+            // a file in place of the folder is user data, not a missing skill
+            if location.is_file() {
+                state.changed = true;
+                return Ok(state);
+            }
             for (relative, blob) in files {
                 compare(&join_relative(location, relative), blob, &mut state)?;
             }

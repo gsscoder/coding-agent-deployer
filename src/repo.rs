@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::agents::{PROFILES, matches_name_pattern};
 use crate::git;
 use crate::scan;
-use crate::state::{self, Asset, Config, Kind, RepoEntry, Scan, short};
+use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Scan, short};
 use crate::target;
 
 const CADEP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -124,42 +124,6 @@ pub fn show(alias: &str) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Row per alias: alias, old and new short commit, or alias and `up to date`
-pub fn fetch(alias: Option<&str>) -> Result<ExitCode> {
-    let path = state::config_path()?;
-    let mut config = Config::load(&path)?;
-    if let Some(alias) = alias {
-        alias_index(&config, alias)?;
-    }
-    let mut code = ExitCode::SUCCESS;
-    let selected = config
-        .repos
-        .iter_mut()
-        .filter(|repo| alias.is_none_or(|alias| repo.alias == alias));
-    for repo in selected {
-        match fetch_scan(&repo.url, repo.git_ref.as_deref()) {
-            Ok(scan) if scan.commit == repo.commit => {
-                print_row(format_args!("{}\tup to date", repo.alias))?;
-            }
-            Ok(scan) => {
-                print_row(format_args!(
-                    "{}\t{}\t{}",
-                    repo.alias,
-                    short(&repo.commit),
-                    short(&scan.commit)
-                ))?;
-                repo.commit = scan.commit;
-            }
-            Err(e) => {
-                eprintln!("{}", target::error_line(format!("{}: {e:#}", repo.alias)));
-                code = ExitCode::FAILURE;
-            }
-        }
-    }
-    config.save(&path)?;
-    Ok(code)
-}
-
 /// Row on a changed ref: alias, old and new ref, old and new short commit; else alias and
 /// `unchanged`. The hint on stderr names the targets that `update` must move; none when the
 /// commit is the same. A folder source has no ref: always an error
@@ -223,7 +187,7 @@ pub fn remove(alias: &str) -> Result<ExitCode> {
 /// Scan of `commit`: from the scan cache when it matches `commit` and this cadep version,
 /// else discovered again and written to the scan cache; fetches `commit` when the source
 /// cache lacks it
-pub fn scan_for(url: &str, commit: &str) -> Result<Scan> {
+fn scan_for(url: &str, commit: &str) -> Result<Scan> {
     let cache = state::source_cache_path(url)?;
     git::ensure_cache(&cache)?;
     git::ensure_commit(&cache, url, commit)?;
@@ -252,6 +216,15 @@ pub fn print_row(row: fmt::Arguments<'_>) -> Result<()> {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e).context("cannot write to stdout"),
         _ => Ok(()),
     }
+}
+
+/// Row of a record that `deploy` or `update` changed:
+/// `<action>\t<coding agent>\t<kind>\t<name>\t<alias>`
+pub fn print_change(action: &str, record: &Record) -> Result<()> {
+    print_row(format_args!(
+        "{action}\t{}\t{}\t{}\t{}",
+        record.coding_agent, record.kind, record.name, record.alias
+    ))
 }
 
 /// Fetches `git_ref` (remote HEAD when absent) and returns the scan of the fetched commit

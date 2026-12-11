@@ -50,8 +50,10 @@ fn deploy_assets(
     check_folder_source(source_url, target)?;
     let (index, scan) = match resolved {
         Source::Registered(index) => {
-            let RepoEntry { url, commit, .. } = &config.repos[index];
-            (index, repo::scan_for(url, commit)?)
+            let repo = &mut config.repos[index];
+            let scan = repo::fetch_scan(&repo.url, repo.git_ref.as_deref())?;
+            repo.commit.clone_from(&scan.commit);
+            (index, scan)
         }
         Source::New { alias, url } => {
             let scan = repo::fetch_scan(&url, None)?;
@@ -112,20 +114,25 @@ fn deploy_assets(
                     Err(e) => report.error(&subject(&record), e),
                     Ok(()) => {
                         let records = target.records_mut(&mut config);
-                        match replaces {
+                        let (action, index) = match replaces {
                             Some(index) => {
                                 let old = std::mem::replace(&mut records[index], record);
                                 report.warning(
                                     &subject(&old),
                                     format!("replaced the copy from {}", old.alias),
                                 );
+                                ("replaced", index)
                             }
-                            None => records.push(record),
-                        }
+                            None => {
+                                records.push(record);
+                                ("written", records.len() - 1)
+                            }
+                        };
                         config.save(&config_path)?;
                         if let Some(message) = added.take() {
                             eprintln!("{message}");
                         }
+                        repo::print_change(action, &target.records(&config)[index])?;
                         report.written(profile.id);
                     }
                 },
@@ -135,9 +142,7 @@ fn deploy_assets(
     if skipped > 0 {
         eprintln!(
             "hint: skipped assets are already deployed from {alias}\n  \
-             to refresh them, run {}\n  \
-             then run {}",
-            sample(&format!("cadep repo fetch {alias}")),
+             to refresh them, run {}",
             sample("cadep update <target>")
         );
     }

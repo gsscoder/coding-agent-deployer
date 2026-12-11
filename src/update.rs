@@ -1,13 +1,12 @@
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::path::Path;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 
 use crate::repo;
-use crate::state::{self, Asset, Config, Record, RepoEntry, Scan};
+use crate::state::{self, Asset, Config, Record, Scan};
 use crate::target::{self, Report, TargetDir};
 
 pub fn run(target: &Path, force: bool) -> Result<ExitCode> {
@@ -18,12 +17,11 @@ pub fn run(target: &Path, force: bool) -> Result<ExitCode> {
 fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Result<()> {
     let config_path = state::config_path()?;
     let mut config = Config::load(&config_path)?;
+    let scans = fetch_sources(target, &mut config, &config_path)?;
     let records = target.records(&config);
-    // scans of the current commits, by alias
-    let mut scans = BTreeMap::new();
     let steps: Vec<Result<Step>> = records
         .iter()
-        .map(|record| plan(&config, record, &mut scans))
+        .map(|record| plan(&config, target, record, &scans, force))
         .collect();
     let writes_without_folder = records.iter().zip(&steps).any(|(record, step)| {
         record.active
@@ -38,35 +36,26 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
         .map(|index| &config.targets[index].picks);
     // hint per alias with new assets
     let mut new_assets = Vec::new();
-    let aliases: BTreeSet<&str> = records.iter().map(|record| record.alias.as_str()).collect();
-    for alias in aliases {
-        // a plan error is a failure of the alias (unknown alias or scan), already reported by
-        // each of its records
-        let failed = records
-            .iter()
-            .zip(&steps)
-            .any(|(record, step)| record.alias == alias && step.is_err());
-        if failed {
+    for (alias, fetched) in &scans {
+        // a failed fetch is already reported by each record of the alias
+        let Ok(scan) = fetched else {
+            continue;
+        };
+        let patterns = picks.and_then(|picks| picks.get(alias)).map(Vec::as_slice);
+        if !has_new_assets(target, records, scan, patterns) {
             continue;
         }
-        let patterns = picks.and_then(|picks| picks.get(alias)).map(Vec::as_slice);
-        match scan_of(&config, alias, &mut scans) {
-            Ok(scan) if has_new_assets(target, records, scan, patterns) => {
-                // a stored pattern that selects no asset anymore would fail the suggested deploy
-                let quoted: String = patterns
-                    .into_iter()
-                    .flatten()
-                    .filter(|pattern| selects(target, scan, pattern))
-                    .map(|pattern| format!(" '{pattern}'"))
-                    .collect();
-                new_assets.push(format!(
-                    "new assets in {alias}: run {}",
-                    state::sample(&format!("cadep deploy {alias} {}{quoted}", target.key))
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => report.warning(alias, format!("cannot check for new assets: {e:#}")),
-        }
+        // a stored pattern that selects no asset anymore would fail the suggested deploy
+        let quoted: String = patterns
+            .into_iter()
+            .flatten()
+            .filter(|pattern| selects(target, scan, pattern))
+            .map(|pattern| format!(" '{pattern}'"))
+            .collect();
+        new_assets.push(format!(
+            "new assets in {alias}: run {}",
+            state::sample(&format!("cadep deploy {alias} {}{quoted}", target.key))
+        ));
     }
     let mut index = 0;
     for step in steps {
@@ -76,14 +65,28 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
             Ok(Applied::Skipped) => report.skipped(),
             Ok(Applied::Repinned) => {
                 config.save(&config_path)?;
+                repo::print_change("repinned", &target.records(&config)[index])?;
                 report.updated();
             }
             Ok(Applied::Written(id)) => {
                 config.save(&config_path)?;
+                repo::print_change("written", &target.records(&config)[index])?;
                 report.written(&id);
+            }
+            Ok(Applied::Restored {
+                coding_agent,
+                action,
+            }) => {
+                repo::print_change(action, &target.records(&config)[index])?;
+                report.written(&coding_agent);
+            }
+            Ok(Applied::Diverged(conflict)) => {
+                report.warning(&subject, conflict);
+                report.skipped();
             }
             Ok(Applied::Removed { record, deleted }) => {
                 config.save(&config_path)?;
+                repo::print_change("removed", &record)?;
                 if deleted {
                     report.deleted(&record.coding_agent);
                 } else {
@@ -105,8 +108,12 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
 
 /// What `update` does with one record
 enum Step {
-    /// Same commit
+    /// Same commit, no file to write
     Skip,
+    /// Same commit, files to write again: `url` of its alias, `action` of its change row
+    Restore { url: String, action: &'static str },
+    /// Same commit, changed files, no `force`
+    Diverged,
     /// Asset still in the source, tagged for the record coding agent: `url` of its alias, new
     /// `commit` and `path`
     Move {
@@ -125,6 +132,13 @@ enum Applied {
     Repinned,
     /// Files written in the folder of this coding agent id
     Written(String),
+    /// Files written again at the same commit, config unchanged
+    Restored {
+        coding_agent: String,
+        action: &'static str,
+    },
+    /// Changed files left as they are: the conflict message
+    Diverged(String),
     /// This record left the config; `deleted`: its files were deleted
     Removed {
         record: Record,
@@ -132,13 +146,68 @@ enum Applied {
     },
 }
 
-/// Step of `record` against the commit of its alias; `scans` caches the scan of each alias
-fn plan(config: &Config, record: &Record, scans: &mut BTreeMap<String, Scan>) -> Result<Step> {
-    let RepoEntry { url, commit, .. } = target::source(config, &record.alias)?;
-    if *commit == record.commit {
-        return Ok(Step::Skip);
+/// Fetches each registered alias with records in `target` once, prints its row, and moves its
+/// `repos[].commit` to the fetched commit; saves the config when a commit moved. Result by alias:
+/// scan of the fetched commit, or the fetch error
+fn fetch_sources(
+    target: &TargetDir,
+    config: &mut Config,
+    config_path: &Path,
+) -> Result<BTreeMap<String, Result<Scan>>> {
+    let aliases: BTreeSet<String> = target
+        .records(config)
+        .iter()
+        .map(|record| record.alias.clone())
+        .collect();
+    let mut scans = BTreeMap::new();
+    let mut moved = false;
+    for repo in config
+        .repos
+        .iter_mut()
+        .filter(|repo| aliases.contains(&repo.alias))
+    {
+        let fetched = repo::fetch_scan(&repo.url, repo.git_ref.as_deref());
+        match &fetched {
+            Ok(scan) if scan.commit == repo.commit => {
+                repo::print_row(format_args!("{}\tup to date", repo.alias))?;
+            }
+            Ok(scan) => {
+                repo::print_row(format_args!(
+                    "{}\t{} → {}",
+                    repo.alias,
+                    state::short(&repo.commit),
+                    state::short(&scan.commit)
+                ))?;
+                repo.commit.clone_from(&scan.commit);
+                moved = true;
+            }
+            Err(_) => {}
+        }
+        scans.insert(repo.alias.clone(), fetched);
     }
-    let scan = scan_of(config, &record.alias, scans)?;
+    if moved {
+        config.save(config_path)?;
+    }
+    Ok(scans)
+}
+
+/// Step of `record` against the fetched commit of its alias in `scans`; a failed fetch fails
+/// the record
+fn plan(
+    config: &Config,
+    target: &TargetDir,
+    record: &Record,
+    scans: &BTreeMap<String, Result<Scan>>,
+    force: bool,
+) -> Result<Step> {
+    // only registered aliases were fetched
+    let fetched = scans
+        .get(&record.alias)
+        .with_context(|| format!("unknown alias {}", record.alias))?;
+    let scan = fetched.as_ref().map_err(|e| anyhow!("{e:#}"))?;
+    if scan.commit == record.commit {
+        return plan_repair(config, target, record, force);
+    }
     let asset = scan.assets.iter().find(|asset| {
         asset.kind == record.kind
             && asset.name == record.name
@@ -146,31 +215,35 @@ fn plan(config: &Config, record: &Record, scans: &mut BTreeMap<String, Scan>) ->
     });
     Ok(match asset {
         Some(asset) => Step::Move {
-            url: url.clone(),
-            commit: commit.clone(),
+            url: target::source(config, &record.alias)?.url.clone(),
+            commit: scan.commit.clone(),
             path: asset.path.clone(),
         },
         None => Step::Drop,
     })
 }
 
-/// Scan of the current commit of `alias`; `scans` caches the scan of each alias
-fn scan_of<'a>(
-    config: &Config,
-    alias: &str,
-    scans: &'a mut BTreeMap<String, Scan>,
-) -> Result<&'a Scan> {
-    Ok(match scans.entry(alias.to_owned()) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => {
-            let RepoEntry { url, commit, .. } = target::source(config, alias)?;
-            entry.insert(repo::scan_for(url, commit)?)
-        }
+/// Step of `record` whose commit did not move: only the files of an active record in a present
+/// coding agent folder are checked
+fn plan_repair(config: &Config, target: &TargetDir, record: &Record, force: bool) -> Result<Step> {
+    if !record.active || !target.has_coding_agent(&record.coding_agent) {
+        return Ok(Step::Skip);
+    }
+    let files = target.inspect(config, record)?;
+    let action = match (files.changed, files.missing) {
+        (false, false) => return Ok(Step::Skip),
+        (false, true) => "restored",
+        (true, _) if force => "overwritten",
+        (true, _) => return Ok(Step::Diverged),
+    };
+    Ok(Step::Restore {
+        url: target::source(config, &record.alias)?.url.clone(),
+        action,
     })
 }
 
-/// Spec "update" for the record at `index`; a changed active record is an error unless `force`;
-/// a failed write keeps the old commit and path; the caller saves the config
+/// Spec "update" for the record at `index`; moving or removing a changed active record is an
+/// error unless `force`; a failed write keeps the old commit and path; the caller saves the config
 fn apply(
     target: &TargetDir,
     config: &mut Config,
@@ -181,6 +254,14 @@ fn apply(
     let record = &target.records(config)[index];
     match step {
         Step::Skip => Ok(Applied::Skipped),
+        Step::Restore { url, action } => {
+            target.materialize(record, &url)?;
+            Ok(Applied::Restored {
+                coding_agent: record.coding_agent.clone(),
+                action,
+            })
+        }
+        Step::Diverged => Ok(Applied::Diverged(target.changed_conflict(record)?)),
         Step::Move { url, commit, path } => {
             target.check_unchanged(config, record, force)?;
             let record = &mut target.records_mut(config)[index];

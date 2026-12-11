@@ -232,50 +232,6 @@ fn repo_show_lists_valid_and_invalid_assets() {
 }
 
 #[test]
-fn repo_fetch_reports_old_and_new_commit() {
-    let env = Env::new();
-    let (source, old) = source_with_assets();
-    assert_eq!(code(&env.run(&["repo", "add", "src", &source.url()])), 0);
-    let new = source.commit(
-        &[("agents/foo.md", b"---\nname: foo\ndescription: v2\n---\n")],
-        &[],
-    );
-
-    let fetched = env.run(&["repo", "fetch"]);
-    assert_eq!(code(&fetched), 0, "{}", stderr(&fetched));
-    assert_eq!(
-        stdout(&fetched),
-        format!("src\t{}\t{}\n", &old[..7], &new[..7])
-    );
-    assert_eq!(env.config_json()["repos"][0]["commit"], new.as_str());
-
-    let again = env.run(&["repo", "fetch", "src"]);
-    assert_eq!(code(&again), 0, "{}", stderr(&again));
-    assert_eq!(stdout(&again), "src\tup to date\n");
-}
-
-#[test]
-fn repo_fetch_error_of_one_alias_does_not_stop_the_others() {
-    let env = Env::new();
-    let (broken, _) = source_with_assets();
-    let (source, _) = source_with_assets();
-    assert_eq!(code(&env.run(&["repo", "add", "broken", &broken.url()])), 0);
-    assert_eq!(code(&env.run(&["repo", "add", "src", &source.url()])), 0);
-    let mut config = env.config_json();
-    config["repos"][0]["url"] = path_str(&env.home.path().join("gone")).into();
-    write_config(&env, &config);
-
-    let fetched = env.run(&["repo", "fetch"]);
-    assert_eq!(code(&fetched), 1);
-    assert!(
-        stderr(&fetched).contains("error: broken: "),
-        "{}",
-        stderr(&fetched)
-    );
-    assert_eq!(stdout(&fetched), "src\tup to date\n");
-}
-
-#[test]
 fn repo_remove_is_refused_while_a_target_tracks_the_alias() {
     let env = Env::new();
     let (source, commit) = source_with_assets();
@@ -599,6 +555,7 @@ fn deploy_over_an_untracked_file_needs_force() {
         "{}",
         stderr(&deployed)
     );
+    assert_eq!(stdout(&deployed), "written\tclaude-code\tskill\tbar\tsrc\n");
     assert_eq!(std::fs::read(&agent).expect("read agent"), b"mine\n");
     let skill = target.path().join(".claude").join("skills").join("bar");
     assert!(skill.join("SKILL.md").is_file());
@@ -700,6 +657,10 @@ fn deploy_with_replace_takes_over_a_name_deployed_from_another_alias() {
             ),
         "{}",
         stderr(&replaced)
+    );
+    assert_eq!(
+        stdout(&replaced),
+        "replaced\tclaude-code\tagent\tfoo\tother\n"
     );
     assert_eq!(std::fs::read(&agent).expect("read agent"), AGENT_FOO_V2);
     assert_eq!(
@@ -925,8 +886,7 @@ fn deploy_with_replace_skips_assets_already_deployed_from_the_same_alias() {
     assert!(
         stderr(&again).contains(
             "hint: skipped assets are already deployed from src\n  \
-             to refresh them, run cadep repo fetch src\n  \
-             then run cadep update <target>\n\ndone:"
+             to refresh them, run cadep update <target>\n\ndone:"
         ),
         "{}",
         stderr(&again)
@@ -1017,6 +977,17 @@ fn deploy_with_replace_swaps_in_place_and_appends_the_new_assets() {
             .contains("done: 2 written, 0 deleted, 0 updated, 0 skipped, errors: 0, warnings: 1\n"),
         "{}",
         stderr(&replaced)
+    );
+    // a takeover and a new asset in one run: each row has its own action
+    let out = stdout(&replaced);
+    let mut rows: Vec<&str> = out.lines().collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            "replaced\tclaude-code\tagent\tfoo\tother",
+            "written\tclaude-code\tagent\tbaz\tother",
+        ]
     );
     assert_eq!(
         record_keys(&env),
@@ -1167,10 +1138,11 @@ fn undeploy_of_a_changed_file_needs_force() {
 }
 
 #[test]
-fn update_moves_records_to_the_fetched_commit() {
+fn update_fetches_and_moves_records_to_the_new_commit() {
     let env = Env::new();
     let (source, target) = deployed_target(&env);
     let dir = path_str(target.path());
+    let old = first_repo_commit(&env);
     // skill bar turned off by hand: files deleted, record inactive
     let bar = target.path().join(".claude").join("skills").join("bar");
     std::fs::remove_dir_all(&bar).expect("delete skill");
@@ -1185,7 +1157,6 @@ fn update_moves_records_to_the_fetched_commit() {
         ],
         &["agents/review/foo.md"],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     assert!(
@@ -1195,6 +1166,17 @@ fn update_moves_records_to_the_fetched_commit() {
         "{}",
         stderr(&updated)
     );
+    assert_eq!(
+        stdout(&updated),
+        format!(
+            "src\t{} → {}\n\
+             written\tclaude-code\tagent\tfoo\tsrc\n\
+             repinned\tclaude-code\tskill\tbar\tsrc\n",
+            &old[..7],
+            &new[..7]
+        )
+    );
+    assert_eq!(env.config_json()["repos"][0]["commit"], new.as_str());
     let agent = target.path().join(".claude").join("agents").join("foo.md");
     assert_eq!(std::fs::read(&agent).expect("read agent"), AGENT_FOO_V2);
     assert!(!bar.exists());
@@ -1217,7 +1199,6 @@ fn update_removes_assets_gone_upstream_and_suggests_deploy_for_new_ones() {
         )],
         &["skills/bar/SKILL.md", "skills/bar/refs/notes.md"],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
 
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
@@ -1232,6 +1213,13 @@ fn update_removes_assets_gone_upstream_and_suggests_deploy_for_new_ones() {
             && err.contains(&suggestion)
             && err.find(&suggestion) < err.find(done),
         "{err}"
+    );
+    assert!(
+        stdout(&updated).ends_with(
+            "written\tclaude-code\tagent\tfoo\tsrc\nremoved\tclaude-code\tskill\tbar\tsrc\n"
+        ),
+        "{}",
+        stdout(&updated)
     );
     let claude = target.path().join(".claude");
     assert_eq!(names(&claude.join("agents")), ["foo.md"]);
@@ -1250,7 +1238,6 @@ fn update_of_changed_records_needs_force() {
         &[("skills/bar/refs/notes.md", b"notes v2\n")],
         &["agents/review/foo.md"],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let claude = target.path().join(".claude");
     let agent = claude.join("agents").join("foo.md");
     let bar = claude.join("skills").join("bar");
@@ -1268,7 +1255,8 @@ fn update_of_changed_records_needs_force() {
         stderr(&updated)
     );
     assert_eq!(std::fs::read(&agent).expect("read agent"), b"edited\n");
-    assert_eq!(env.config_json(), config);
+    // the fetch moved the commit of the source; the records keep theirs
+    assert_eq!(env.config_json()["targets"], config["targets"]);
 
     let forced = env.run(&["update", dir, "--force"]);
     assert_eq!(code(&forced), 0, "{}", stderr(&forced));
@@ -1295,7 +1283,6 @@ fn update_that_writes_without_coding_agent_folder_changes_nothing() {
     let (source, target) = deployed_target(&env);
     let dir = path_str(target.path());
     source.commit(&[("skills/bar/refs/notes.md", b"notes v2\n")], &[]);
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let claude = target.path().join(".claude");
     std::fs::rename(&claude, target.path().join("claude-off")).expect("hide .claude");
     let config = env.config_json();
@@ -1307,8 +1294,192 @@ fn update_that_writes_without_coding_agent_folder_changes_nothing() {
         target_key(target.path())
     );
     assert!(stderr(&updated).contains(&error), "{}", stderr(&updated));
-    assert_eq!(env.config_json(), config);
+    // the fetch moved the commit of the source; the records keep theirs
+    assert_eq!(env.config_json()["targets"], config["targets"]);
     assert!(!claude.exists());
+}
+
+#[test]
+fn update_with_an_unreachable_source_fails_its_records_and_still_updates_the_others() {
+    let env = Env::new();
+    let (source, target) = deployed_target(&env);
+    let dir = path_str(target.path());
+    let (other, old) = add_other_source(&env, &[("agents/baz.md", AGENT_BAZ)]);
+    assert_eq!(code(&env.run(&["deploy", "other", dir])), 0);
+    let new = other.commit(&[("agents/baz.md", AGENT_BAZ_V2)], &[]);
+    let src_commit = first_repo_commit(&env);
+    let src_path = source.path();
+    std::fs::rename(&src_path, format!("{src_path}-moved")).expect("move source repo");
+
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 1);
+    let err = stderr(&updated);
+    assert!(
+        err.contains("error: claude-code agent foo: ")
+            && err.contains("error: claude-code skill bar: ")
+            && err.contains("errors: 2"),
+        "{err}"
+    );
+    assert_eq!(
+        stdout(&updated),
+        format!(
+            "other\t{} → {}\nwritten\tclaude-code\tagent\tbaz\tother\n",
+            &old[..7],
+            &new[..7]
+        )
+    );
+    let agent = target.path().join(".claude").join("agents").join("baz.md");
+    assert_eq!(std::fs::read(agent).expect("read agent"), AGENT_BAZ_V2);
+    assert_eq!(first_repo_commit(&env), src_commit);
+    let records = first_records(&env);
+    assert_eq!(records[0]["commit"], src_commit.as_str());
+    assert_eq!(records[2]["commit"], new.as_str());
+}
+
+// update at the same commit repairs the drift of active records; an inactive record stays off
+// (see `target_commands_print_header_first_rows_on_stdout_and_summary_last`)
+// ASSUMPTION: `update --force` over a changed record counts no warning
+
+#[test]
+fn update_restores_the_missing_files_of_active_records_at_the_same_commit() {
+    // a deleted file holds no user change, so it comes back without --force
+    let env = Env::new();
+    let (_source, target) = deployed_target(&env);
+    let dir = path_str(target.path());
+    let claude = target.path().join(".claude");
+    let agent = claude.join("agents").join("foo.md");
+    let bar = claude.join("skills").join("bar");
+    let notes = bar.join("refs").join("notes.md");
+    let config = env.config_json();
+
+    for (deleted, bytes, row) in [
+        (&agent, AGENT_FOO, "agent\tfoo"),
+        (&notes, SKILL_BAR_NOTES, "skill\tbar"),
+    ] {
+        std::fs::remove_file(deleted).expect("delete deployed file");
+
+        let updated = env.run(&["update", dir]);
+        assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+        assert_eq!(
+            stdout(&updated),
+            format!("src\tup to date\nrestored\tclaude-code\t{row}\tsrc\n")
+        );
+        assert!(
+            stderr(&updated).contains(RELOAD_HINT) && stderr(&updated).contains(&summary(1, 1, 0)),
+            "{}",
+            stderr(&updated)
+        );
+        assert_eq!(std::fs::read(deleted).expect("read restored file"), bytes);
+        assert_eq!(env.config_json(), config);
+    }
+    assert_eq!(
+        std::fs::read(bar.join("SKILL.md")).expect("read skill"),
+        SKILL_BAR
+    );
+}
+
+#[test]
+fn update_at_the_same_commit_warns_for_changed_records_and_overwrites_them_with_force() {
+    // user changes survive a plain update, also when the same skill misses a file
+    let env = Env::new();
+    let (_source, target) = deployed_target(&env);
+    let dir = path_str(target.path());
+    let claude = target.path().join(".claude");
+    let agent = claude.join("agents").join("foo.md");
+    let bar = claude.join("skills").join("bar");
+    let notes = bar.join("refs").join("notes.md");
+    std::fs::write(&agent, b"edited\n").expect("edit agent");
+    std::fs::write(bar.join("extra.md"), b"extra\n").expect("add skill file");
+    std::fs::remove_file(&notes).expect("delete skill file");
+    let config = env.config_json();
+    let short = &first_repo_commit(&env)[..7];
+
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert_eq!(stdout(&updated), "src\tup to date\n");
+    let err = stderr(&updated);
+    for (subject, location) in [
+        (
+            "agent foo",
+            Path::new(".claude").join("agents").join("foo.md"),
+        ),
+        ("skill bar", Path::new(".claude").join("skills").join("bar")),
+    ] {
+        let warning = format!(
+            "warning: claude-code {subject}: changed file conflict: {} differs from commit \
+             {short}\n  --force discards the changes\n",
+            location.display()
+        );
+        assert!(err.contains(&warning), "{err}");
+    }
+    assert!(
+        !err.contains(RELOAD_HINT)
+            && err.contains(
+                "done: 0 written, 0 deleted, 0 updated, 2 skipped, errors: 0, warnings: 2\n"
+            ),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&agent).expect("read agent"), b"edited\n");
+    assert_eq!(names(&bar), ["SKILL.md", "extra.md", "refs"]);
+    assert!(!notes.exists());
+    assert_eq!(env.config_json(), config);
+
+    let forced = env.run(&["update", dir, "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
+    assert_eq!(
+        stdout(&forced),
+        "src\tup to date\n\
+         overwritten\tclaude-code\tagent\tfoo\tsrc\n\
+         overwritten\tclaude-code\tskill\tbar\tsrc\n"
+    );
+    assert!(
+        stderr(&forced).contains(&summary(2, 0, 0)),
+        "{}",
+        stderr(&forced)
+    );
+    assert_eq!(std::fs::read(&agent).expect("read agent"), AGENT_FOO);
+    assert_eq!(names(&bar), ["SKILL.md", "refs"]);
+    assert_eq!(std::fs::read(&notes).expect("read notes"), SKILL_BAR_NOTES);
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn update_at_the_same_commit_without_coding_agent_folder_skips_the_records() {
+    // nothing to repair into: a removed coding agent folder is not drift, and not an error
+    let env = Env::new();
+    let (_source, target) = deployed_target(&env);
+    let claude = target.path().join(".claude");
+    std::fs::remove_dir_all(&claude).expect("delete .claude");
+    let config = env.config_json();
+
+    let updated = env.run(&["update", path_str(target.path())]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert_eq!(stdout(&updated), "src\tup to date\n");
+    assert!(
+        stderr(&updated).contains(&summary(0, 2, 0)),
+        "{}",
+        stderr(&updated)
+    );
+    assert!(!claude.exists());
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn update_does_not_overwrite_a_file_that_replaced_a_skill_folder() {
+    let env = Env::new();
+    let (_source, target) = deployed_target(&env);
+    let bar = target.path().join(".claude/skills/bar");
+    std::fs::remove_dir_all(&bar).expect("delete bar");
+    std::fs::write(&bar, "mine").expect("write bar");
+
+    let updated = env.run(&["update", path_str(target.path())]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert!(
+        stderr(&updated).contains("warning: claude-code skill bar: "),
+        "{}",
+        stderr(&updated)
+    );
+    assert_eq!(std::fs::read_to_string(&bar).expect("read bar"), "mine");
 }
 
 // step 9: set-asset
@@ -1621,11 +1792,17 @@ fn target_commands_print_header_first_rows_on_stdout_and_summary_last() {
     let hint = "Run /reload-plugins or restart Claude Code to load the changes\n";
 
     let deployed = env.run(&["deploy", "src", dir]);
-    assert_eq!(stdout(&deployed), "");
+    assert_eq!(
+        stdout(&deployed),
+        "written\tclaude-code\tagent\tfoo\tsrc\nwritten\tclaude-code\tskill\tbar\tsrc\n"
+    );
     assert_eq!(
         stderr(&deployed),
         format!("{header}{hint}{}", summary(2, 0, 0))
     );
+
+    // skipped assets have no row
+    assert_eq!(stdout(&env.run(&["deploy", "src", dir])), "");
 
     let listed = env.run(&["list", dir]);
     let short = &commit[..7];
@@ -1646,7 +1823,7 @@ fn target_commands_print_header_first_rows_on_stdout_and_summary_last() {
     );
 
     let updated = env.run(&["update", dir]);
-    assert_eq!(stdout(&updated), "");
+    assert_eq!(stdout(&updated), "src\tup to date\n");
     assert_eq!(stderr(&updated), format!("{header}{}", summary(0, 2, 0)));
 
     let undeployed = env.run(&["undeploy", "src", dir]);
@@ -1724,7 +1901,6 @@ fn update_that_drops_assets_without_files_counts_updated_without_reload_hint() {
             "skills/bar/refs/notes.md",
         ],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let claude = target.path().join(".claude");
     std::fs::remove_file(claude.join("agents").join("foo.md")).expect("delete agent");
     std::fs::remove_dir_all(claude.join("skills").join("bar")).expect("delete skill");
@@ -1892,23 +2068,34 @@ fn repo_add_of_a_registered_url_without_git_suffix_fails() {
 }
 
 #[test]
-fn repo_fetch_does_not_change_targets() {
+fn deploy_of_a_registered_source_fetches_its_new_commit() {
+    // new assets come from the fetched commit; deployed records move only with `update`
     let env = Env::new();
     let (source, target) = deployed_target(&env);
     let records = first_records(&env);
-    source.commit(
-        &[(
-            "agents/review/foo.md",
-            b"---\nname: foo\ndescription: v2\n---\n",
-        )],
-        &[],
-    );
+    let new = source.commit(&[("agents/baz.md", AGENT_BAZ)], &[]);
 
-    let fetched = env.run(&["repo", "fetch"]);
-    assert_eq!(code(&fetched), 0, "{}", stderr(&fetched));
-    assert_eq!(first_records(&env), records);
-    let agent = target.path().join(".claude").join("agents").join("foo.md");
-    assert_eq!(std::fs::read(agent).expect("read agent"), AGENT_FOO);
+    let deployed = env.run(&["deploy", "src", path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(1, 2, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(env.config_json()["repos"][0]["commit"], new.as_str());
+    let now = first_records(&env);
+    assert_eq!(now[..2], records[..]);
+    assert_eq!(now[2]["name"], "baz");
+    assert_eq!(now[2]["commit"], new.as_str());
+    let agents = target.path().join(".claude").join("agents");
+    assert_eq!(
+        std::fs::read(agents.join("baz.md")).expect("read agent"),
+        AGENT_BAZ
+    );
+    assert_eq!(
+        std::fs::read(agents.join("foo.md")).expect("read agent"),
+        AGENT_FOO
+    );
 }
 
 #[test]
@@ -1917,7 +2104,6 @@ fn deploy_skips_inactive_and_older_commit_records() {
     let (source, target) = deployed_target(&env);
     assert_eq!(code(&set_asset(&env, &target, "agent", &["off", "foo"])), 0);
     source.commit(&[("skills/bar/refs/notes.md", b"notes v2\n")], &[]);
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let records = first_records(&env);
 
     let deployed = env.run(&["deploy", "src", path_str(target.path())]);
@@ -1977,7 +2163,6 @@ fn update_removes_untagged_assets_and_inactive_records_of_gone_assets() {
         &[("agents/review/foo.md", b"---\nname: foo\n---\nbody\n")],
         &["skills/bar/SKILL.md", "skills/bar/refs/notes.md"],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
 
     let updated = env.run(&["update", path_str(target.path())]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
@@ -2032,7 +2217,6 @@ fn set_asset_and_update_that_stop_after_the_header_end_with_the_summary_line() {
     let (source, target) = deployed_target(&env);
     assert_eq!(code(&set_asset(&env, &target, "agent", &["off", "foo"])), 0);
     source.commit(&[("skills/bar/refs/notes.md", b"notes v2\n")], &[]);
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     std::fs::remove_dir_all(target.path().join(".claude")).expect("delete .claude");
     let missing = format!("no coding agent folder in {}", target_key(target.path()));
 
@@ -2066,9 +2250,9 @@ fn repo_add_of_a_relative_local_path_stores_the_absolute_path() {
     assert_eq!(commit.len(), 40, "{commit}");
 
     // a later run from another working directory still finds the source
-    let fetched = env.run(&["repo", "fetch"]);
-    assert_eq!(code(&fetched), 0, "{}", stderr(&fetched));
-    assert_eq!(stdout(&fetched), "src\tup to date\n");
+    let target = claude_target();
+    let deployed = env.run(&["deploy", "src", path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
     assert_eq!(env.config_json()["repos"][0]["commit"], commit.as_str());
 }
 
@@ -2141,18 +2325,17 @@ fn rows_to_a_closed_stdout_pipe_are_dropped_without_a_panic() {
 }
 
 #[test]
-fn repo_fetch_with_a_closed_stdout_pipe_still_saves_the_new_commits() {
+fn update_with_a_closed_stdout_pipe_still_saves_the_new_commits() {
     let env = Env::new();
-    let (source, _) = source_with_assets();
-    assert_eq!(code(&env.run(&["repo", "add", "src", &source.url()])), 0);
-    let new = source.commit(
-        &[("agents/foo.md", b"---\nname: foo\ndescription: v2\n---\n")],
-        &[],
-    );
+    let (source, target) = deployed_target(&env);
+    let new = source.commit(&[("agents/review/foo.md", AGENT_FOO_V2)], &[]);
 
-    let fetched = env.run_with_closed_stdout(&["repo", "fetch"]);
-    assert_eq!(code(&fetched), 0, "{}", stderr(&fetched));
+    let updated = env.run_with_closed_stdout(&["update", path_str(target.path())]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     assert_eq!(env.config_json()["repos"][0]["commit"], new.as_str());
+    for record in first_records(&env) {
+        assert_eq!(record["commit"], new.as_str());
+    }
 }
 
 #[test]
@@ -2269,13 +2452,12 @@ fn repo_add_with_an_annotated_tag_ref_pins_the_commit() {
     let added = env.run(&["repo", "add", "src", &source.url(), "--ref", "v1.2.0"]);
     assert_eq!(code(&added), 0, "{}", stderr(&added));
     assert_eq!(env.config_json()["repos"][0]["commit"], commit.as_str());
-    let fetched = env.run(&["repo", "fetch"]);
-    assert_eq!(
-        stdout(&fetched),
-        "src\tup to date\n",
-        "{}",
-        stderr(&fetched)
-    );
+    // `deploy` fetches the tag again: the same commit
+    let target = claude_target();
+    let deployed = env.run(&["deploy", "src", path_str(target.path())]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert_eq!(env.config_json()["repos"][0]["commit"], commit.as_str());
+    assert_eq!(first_records(&env)[0]["commit"], commit.as_str());
 }
 
 #[test]
@@ -2730,6 +2912,10 @@ fn deploy_with_a_pattern_that_matches_nothing_fails_but_the_other_patterns_still
         "{}",
         stderr(&deployed)
     );
+    assert_eq!(
+        stdout(&deployed),
+        "written\tclaude-code\tagent\treview-a\tsrc\n"
+    );
     let claude = target.path().join(".claude");
     assert_eq!(names(&claude), ["agents"]);
     assert_eq!(names(&claude.join("agents")), ["review-a.md"]);
@@ -2800,27 +2986,21 @@ fn deploy_from_an_unregistered_url_registers_the_alias_of_its_last_part() {
 }
 
 #[test]
-fn deploy_from_another_form_of_a_registered_url_uses_its_alias_and_pinned_commit() {
-    // `same_url` ignores a trailing `/` and a `.git` suffix; a registered source is not fetched
+fn deploy_from_another_form_of_a_registered_url_uses_its_alias_and_fetches_it() {
+    // `same_url` ignores a trailing `/` and a `.git` suffix; a registered source is fetched
     let mut forms: Vec<fn(&str) -> String> = vec![|url| format!("{url}.git")];
     // a local path on Windows ends with `\`, which `same_url` keeps
     if cfg!(unix) {
         forms.push(|url| format!("{url}/"));
     }
+    let review_a_v2: &[u8] = b"---\nname: review-a\ndescription: v2\n---\n";
     for form in forms {
         let env = Env::new();
         let source = common::Source::new();
-        let pinned = commit_pick_assets(&source);
+        commit_pick_assets(&source);
         let url = source.url();
         assert_eq!(code(&env.run(&["repo", "add", "mine", &url])), 0);
-        source.commit(
-            &[(
-                "agents/review-a.md",
-                b"---\nname: review-a\ndescription: v2\n---\n",
-            )],
-            &[],
-        );
-        let repos = env.config_json()["repos"].clone();
+        let new = source.commit(&[("agents/review-a.md", review_a_v2)], &[]);
         let target = claude_target();
 
         let deployed = env.run(&["deploy", &form(&url), path_str(target.path()), "review-a"]);
@@ -2830,15 +3010,17 @@ fn deploy_from_another_form_of_a_registered_url_uses_its_alias_and_pinned_commit
             "{}",
             stderr(&deployed)
         );
-        assert_eq!(env.config_json()["repos"], repos);
+        let repos = &env.config_json()["repos"];
+        assert_eq!(repos.as_array().map(Vec::len), Some(1));
+        assert_eq!(repos[0]["commit"], new.as_str());
         assert_eq!(record_keys(&env), ["agent review-a mine"]);
-        assert_eq!(first_records(&env)[0]["commit"], pinned.as_str());
+        assert_eq!(first_records(&env)[0]["commit"], new.as_str());
         let agent = target
             .path()
             .join(".claude")
             .join("agents")
             .join("review-a.md");
-        assert_eq!(std::fs::read(agent).expect("read agent"), AGENT_REVIEW_A);
+        assert_eq!(std::fs::read(agent).expect("read agent"), review_a_v2);
     }
 }
 
@@ -3059,7 +3241,6 @@ fn update_with_a_pick_suggests_only_new_assets_that_match_its_patterns() {
         )],
         &[],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
 
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
@@ -3076,7 +3257,6 @@ fn update_with_a_pick_suggests_only_new_assets_that_match_its_patterns() {
         )],
         &[],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     let suggestion = format!(
@@ -3105,7 +3285,6 @@ fn update_with_a_kind_pick_suggests_only_new_assets_of_that_kind() {
         )],
         &[],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
 
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
@@ -3122,7 +3301,6 @@ fn update_with_a_kind_pick_suggests_only_new_assets_of_that_kind() {
         )],
         &[],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     let suggestion = format!(
@@ -3157,7 +3335,6 @@ fn deploy_with_patterns_after_a_full_deploy_adds_no_pick() {
         ],
         &[],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
 
     let deployed = env.run(&["deploy", "src", dir, "review-c"]);
     assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
@@ -3220,7 +3397,6 @@ fn deploy_without_patterns_that_writes_nothing_still_removes_the_pick() {
         )],
         &[],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     let suggestion = format!(
@@ -3252,7 +3428,6 @@ fn update_hint_leaves_out_stored_patterns_that_select_no_asset_anymore() {
         )],
         &["agents/lint.md", "skills/lint/SKILL.md"],
     );
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
 
     let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
@@ -3509,54 +3684,44 @@ fn repo_set_ref_head_of_a_folder_source_fails_and_leaves_the_config_unchanged() 
 }
 
 #[test]
-fn repo_fetch_of_a_folder_reports_up_to_date_until_a_file_changes() {
+fn update_of_a_folder_is_up_to_date_until_a_file_changes_then_picks_up_the_change() {
     // same contents = same snapshot commit
     let env = Env::new();
-    let (_root, folder) = folder_source(&env);
-    let old = first_repo_commit(&env);
-
-    let same = env.run(&["repo", "fetch"]);
-    assert_eq!(code(&same), 0, "{}", stderr(&same));
-    assert_eq!(stdout(&same), "src\tup to date\n");
-
-    write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V2)]);
-    let changed = env.run(&["repo", "fetch"]);
-    assert_eq!(code(&changed), 0, "{}", stderr(&changed));
-    let new = first_repo_commit(&env);
-    assert_eq!(
-        stdout(&changed),
-        format!("src\t{}\t{}\n", &old[..7], &new[..7])
-    );
-
-    let again = env.run(&["repo", "fetch", "src"]);
-    assert_eq!(stdout(&again), "src\tup to date\n");
-}
-
-#[test]
-fn repo_fetch_of_a_folder_does_not_change_a_target_until_update() {
-    let env = Env::new();
     let (_root, folder, target) = deployed_folder(&env);
-    let records = first_records(&env);
+    let dir = path_str(target.path());
+    let old = first_repo_commit(&env);
     let skill = target
         .path()
         .join(".claude")
         .join("skills")
         .join("bar")
         .join("SKILL.md");
+
+    let same = env.run(&["update", dir]);
+    assert_eq!(code(&same), 0, "{}", stderr(&same));
+    assert_eq!(stdout(&same), "src\tup to date\n");
+
     write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V2)]);
-
-    let fetched = env.run(&["repo", "fetch"]);
-    assert_eq!(code(&fetched), 0, "{}", stderr(&fetched));
+    let changed = env.run(&["update", dir]);
+    assert_eq!(code(&changed), 0, "{}", stderr(&changed));
     let new = first_repo_commit(&env);
-    assert_eq!(first_records(&env), records);
-    assert_eq!(std::fs::read(&skill).expect("read skill"), SKILL_BAR);
-
-    let updated = env.run(&["update", path_str(target.path())]);
-    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert_eq!(
+        stdout(&changed),
+        format!(
+            "src\t{} → {}\n\
+             written\tclaude-code\tagent\tfoo\tsrc\n\
+             written\tclaude-code\tskill\tbar\tsrc\n",
+            &old[..7],
+            &new[..7]
+        )
+    );
     assert_eq!(std::fs::read(&skill).expect("read skill"), SKILL_BAR_V2);
     for record in first_records(&env) {
         assert_eq!(record["commit"], new.as_str());
     }
+
+    let again = env.run(&["update", dir]);
+    assert_eq!(stdout(&again), "src\tup to date\n");
 }
 
 #[test]
@@ -3766,13 +3931,11 @@ fn deploy_of_a_folder_inside_the_target_works() {
     );
 }
 
-/// Deployed folder whose first snapshot is gone: the folder changed to v2 and was fetched, then
-/// the source cache was deleted and the folder changed to v3; returns the folder, the target and
-/// the short v2 commit that `update` cannot restore
+/// Deployed folder whose deployed snapshot is gone: the source cache was deleted and the folder
+/// changed to v3; returns the folder, the target and the short deployed commit that `update`
+/// cannot restore
 fn deployed_folder_with_lost_snapshot(env: &Env) -> (TempDir, std::path::PathBuf, TempDir, String) {
     let (root, folder, target) = deployed_folder(env);
-    write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V2)]);
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
     let lost = first_repo_commit(env);
     std::fs::remove_dir_all(env.cache.path().join("repos")).expect("delete source cache");
     write_files(&folder, &[("skills/bar/SKILL.md", SKILL_BAR_V3)]);
@@ -3788,11 +3951,12 @@ fn update_of_a_folder_whose_snapshot_is_gone_and_changed_fails_for_the_record() 
     let updated = env.run(&["update", path_str(target.path())]);
     assert_eq!(code(&updated), 1);
     let error = format!(
-        "snapshot {lost} of {} is gone and the folder changed\n  run cadep repo fetch\n  then run cadep update --force or deploy again",
+        "snapshot {lost} of {} is gone and the folder changed\n  run cadep update --force\n",
         target_key(&folder)
     );
     assert!(stderr(&updated).contains(&error), "{}", stderr(&updated));
-    assert_eq!(env.config_json(), config);
+    // the fetch moved the commit of the source; the records keep theirs
+    assert_eq!(env.config_json()["targets"], config["targets"]);
     let skill = target.path().join(".claude").join("skills").join("bar");
     assert_eq!(
         std::fs::read(skill.join("SKILL.md")).expect("read skill"),
@@ -3801,12 +3965,10 @@ fn update_of_a_folder_whose_snapshot_is_gone_and_changed_fails_for_the_record() 
 }
 
 #[test]
-fn update_force_of_a_folder_works_after_fetch_when_the_old_snapshot_is_gone() {
+fn update_force_of_a_folder_works_when_the_old_snapshot_is_gone() {
     // the old commit is only the baseline of change detection, which `--force` skips
     let env = Env::new();
     let (_root, _folder, target, _lost) = deployed_folder_with_lost_snapshot(&env);
-    assert_eq!(code(&env.run(&["repo", "fetch"])), 0);
-    let new = first_repo_commit(&env);
     let dir = path_str(target.path());
 
     let plain = env.run(&["update", dir]);
@@ -3824,6 +3986,7 @@ fn update_force_of_a_folder_works_after_fetch_when_the_old_snapshot_is_gone() {
         std::fs::read(skill.join("SKILL.md")).expect("read skill"),
         SKILL_BAR_V3
     );
+    let new = first_repo_commit(&env);
     for record in first_records(&env) {
         assert_eq!(record["commit"], new.as_str());
     }
@@ -3957,4 +4120,38 @@ fn folder_source_with_a_hidden_root_name_still_discovers_its_skills() {
     let source = common::Source::named(".hidden-src");
     source.commit(&hidden_copy_files(), &[]);
     assert_hidden_copy_is_ignored("src", &source.path());
+}
+
+// state lock: one cadep process at a time
+
+#[test]
+fn a_command_waits_for_the_state_lock_before_it_loads_the_config() {
+    let env = Env::new();
+    let (first, _) = source_with_assets();
+    let (second, _) = source_with_assets();
+    assert_eq!(code(&env.run(&["repo", "add", "first", &first.url()])), 0);
+    let lock = std::fs::File::create(env.config.path().join("cadep.lock")).expect("create lock");
+    lock.lock().expect("lock the state");
+
+    let dir = std::env::current_dir().expect("current dir");
+    let mut child = env
+        .command(&dir, &["repo", "add", "second", &second.url()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run cadep");
+    // time to finish without the lock; a slow machine can only hide a failure, never cause one
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(child.try_wait().expect("poll cadep").is_none());
+    // the save of the process that holds the lock
+    let mut config = env.config_json();
+    config["repos"][0]["alias"] = "renamed".into();
+    write_config(&env, &config);
+    drop(lock);
+
+    let added = child.wait_with_output().expect("wait for cadep");
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let config = env.config_json();
+    assert_eq!(config["repos"][0]["alias"], "renamed");
+    assert_eq!(config["repos"][1]["alias"], "second");
 }

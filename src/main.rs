@@ -65,7 +65,7 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Move the records of a target to the fetched commit of their source
+    /// Fetch the sources of a target and move its records to the fetched commits
     Update {
         target: PathBuf,
         /// Override changed-file and untracked-file conflicts
@@ -87,8 +87,6 @@ enum RepoCommand {
     List,
     /// List the assets of a source
     Show { alias: String },
-    /// Fetch one source, or all sources
-    Fetch { alias: Option<String> },
     /// Change the ref of a source and fetch it; targets change only with `update`
     SetRef {
         alias: String,
@@ -144,6 +142,8 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command) -> Result<ExitCode> {
+    // every command reads or writes the config or the source cache: held until it returns
+    let _lock = state::lock()?;
     match command {
         Command::Repo(RepoCommand::Add {
             alias,
@@ -152,7 +152,6 @@ fn run(command: Command) -> Result<ExitCode> {
         }) => repo::add(&alias, &url, git_ref.as_deref()),
         Command::Repo(RepoCommand::List) => repo::list(),
         Command::Repo(RepoCommand::Show { alias }) => repo::show(&alias),
-        Command::Repo(RepoCommand::Fetch { alias }) => repo::fetch(alias.as_deref()),
         Command::Repo(RepoCommand::SetRef { alias, git_ref }) => repo::set_ref(&alias, &git_ref),
         Command::Repo(RepoCommand::Remove { alias }) => repo::remove(&alias),
         Command::Deploy {
