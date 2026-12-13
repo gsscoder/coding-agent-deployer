@@ -157,25 +157,40 @@ fn aligned(rows: &[[&str; 5]], color: bool) -> Vec<String> {
 pub fn show(alias: &str) -> Result<ExitCode> {
     let config = Config::load(&state::config_path()?)?;
     let repo = &config.repos[alias_index(&config, alias)?];
-    for asset in scan_for(&repo.url, &repo.commit)?.assets {
-        let kind = asset.kind;
-        match asset.invalid {
-            None => print_row(format_args!(
-                "{kind}\t{}\t{}\t{}",
+    let scan = scan_for(&repo.url, &repo.commit)?;
+    let rows: Vec<Vec<Cow<str>>> = scan
+        .assets
+        .iter()
+        .map(|asset| {
+            let tags = match (&asset.invalid, asset.kind) {
+                (Some(_), _) => Cow::Borrowed("invalid"),
+                (None, Kind::Agent) => Cow::Owned(asset.tags.join(",")),
+                (None, Kind::Skill) => Cow::Borrowed(""),
+            };
+            let mut row = vec![
+                Cow::Owned(asset.kind.to_string()),
                 printable(&asset.name),
-                match kind {
-                    Kind::Agent => asset.tags.join(","),
-                    Kind::Skill => String::new(),
-                },
-                printable(&asset.path)
-            ))?,
-            Some(reason) => print_row(format_args!(
-                "{kind}\t{}\tinvalid\t{}\t{}",
-                printable(&asset.name),
+                tags,
                 printable(&asset.path),
-                printable(&reason)
-            ))?,
-        }
+            ];
+            row.extend(asset.invalid.as_deref().map(printable));
+            row
+        })
+        .collect();
+    let column_width = |column: usize| widest(rows.iter().map(|row| row[column].as_ref()));
+    let layout = Layout::on_terminal(
+        vec![
+            KIND_WIDTH,
+            column_width(1),
+            column_width(2),
+            column_width(3),
+            0,
+        ],
+        0,
+    );
+    for row in &rows {
+        let cells: Vec<&str> = row.iter().map(AsRef::as_ref).collect();
+        print_asset_row(layout.as_ref(), &cells)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -274,13 +289,97 @@ pub fn print_row(row: fmt::Arguments<'_>) -> Result<()> {
     }
 }
 
+/// Width of the kind column: `agent` and `skill`
+pub const KIND_WIDTH: usize = 5;
+
+/// Width in characters of the widest cell
+pub fn widest<'a>(cells: impl IntoIterator<Item = &'a str>) -> usize {
+    cells
+        .into_iter()
+        .map(|cell| cell.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Columns of the asset rows of one command on a terminal. The widths are known before the first
+/// row, so rows can stream. The cell at `kind_at` is a kind and the next cell is the asset name;
+/// both are colored
+pub struct Layout {
+    widths: Vec<usize>,
+    kind_at: usize,
+    color: bool,
+}
+
+impl Layout {
+    /// `None` when stdout is not a terminal: the rows stay tab-separated
+    pub fn on_terminal(widths: Vec<usize>, kind_at: usize) -> Option<Self> {
+        io::stdout().is_terminal().then(|| Self {
+            widths,
+            kind_at,
+            color: dialoguer::console::colors_enabled(),
+        })
+    }
+
+    /// Cells padded to the column widths; the kind is cyan (agent) or orange (skill), the name is
+    /// gold
+    fn row(&self, cells: &[&str]) -> String {
+        let line: String = cells
+            .iter()
+            .zip(&self.widths)
+            .enumerate()
+            .map(|(i, (cell, width))| {
+                // padded apart from the cell: escape codes must not count as width
+                let pad = (width + 1).saturating_sub(cell.chars().count());
+                let paint = match i {
+                    _ if !self.color => "",
+                    i if i == self.kind_at && *cell == "agent" => "\x1b[36m",
+                    i if i == self.kind_at && *cell == "skill" => "\x1b[38;2;255;140;0m",
+                    i if i == self.kind_at + 1 => "\x1b[38;2;255;215;0m",
+                    _ => "",
+                };
+                if paint.is_empty() {
+                    format!("{cell}{:pad$}", "")
+                } else {
+                    format!("{paint}{cell}\x1b[39m{:pad$}", "")
+                }
+            })
+            .collect();
+        line.trim_end().to_owned()
+    }
+}
+
+/// Prints one asset row: padded by `layout` on a terminal, else tab-separated
+pub fn print_asset_row(layout: Option<&Layout>, cells: &[&str]) -> Result<()> {
+    match layout {
+        Some(layout) => print_row(format_args!("{}", layout.row(cells))),
+        None => print_row(format_args!("{}", cells.join("\t"))),
+    }
+}
+
+/// Layout of the rows of `print_change`; `name_width`: width of the widest name that can print
+pub fn change_layout(name_width: usize) -> Option<Layout> {
+    // the longest actions: `repinned`, `replaced`, `restored`
+    const ACTION_WIDTH: usize = 8;
+    let coding_agent_width = widest(PROFILES.iter().map(|profile| profile.id));
+    Layout::on_terminal(
+        vec![ACTION_WIDTH, coding_agent_width, KIND_WIDTH, name_width, 0],
+        2,
+    )
+}
+
 /// Row of a record that `deploy` or `update` changed:
 /// `<action>\t<coding agent>\t<kind>\t<name>\t<alias>`
-pub fn print_change(action: &str, record: &Record) -> Result<()> {
-    print_row(format_args!(
-        "{action}\t{}\t{}\t{}\t{}",
-        record.coding_agent, record.kind, record.name, record.alias
-    ))
+pub fn print_change(action: &str, record: &Record, layout: Option<&Layout>) -> Result<()> {
+    print_asset_row(
+        layout,
+        &[
+            action,
+            &record.coding_agent,
+            &record.kind.to_string(),
+            &record.name,
+            &record.alias,
+        ],
+    )
 }
 
 /// Fetches `git_ref` (remote HEAD when absent) and returns the scan of the fetched commit
@@ -377,6 +476,28 @@ mod tests {
         assert_eq!(
             aligned(&rows, true)[0],
             "a    url \x1b[36m-\x1b[39m    \x1b[33m1234567\x1b[39m skills=7  claude-code=2"
+        );
+    }
+
+    #[test]
+    fn layout_pads_columns_and_colors_kind_and_name() {
+        let mut layout = Layout {
+            widths: vec![8, 5, 6, 0],
+            kind_at: 1,
+            color: false,
+        };
+        assert_eq!(
+            layout.row(&["written", "skill", "ab", "src"]),
+            "written  skill ab     src"
+        );
+        layout.color = true;
+        assert_eq!(
+            layout.row(&["written", "skill", "ab", "src"]),
+            "written  \x1b[38;2;255;140;0mskill\x1b[39m \x1b[38;2;255;215;0mab\x1b[39m     src"
+        );
+        assert_eq!(
+            layout.row(&["removed", "agent", "abcdef"]),
+            "removed  \x1b[36magent\x1b[39m \x1b[38;2;255;215;0mabcdef\x1b[39m"
         );
     }
 }

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::agents::matches_name_pattern;
 use crate::git;
-use crate::repo;
+use crate::repo::{self, Layout};
 use crate::state::{self, Asset, Config, Record, RepoEntry, Target, sample, short};
 use crate::target::{Report, TargetDir, matches_asset, subject};
 
@@ -84,6 +84,9 @@ fn deploy_assets(
                 .iter()
                 .any(|pattern| matches_asset(pattern, asset.kind, &asset.name))
     };
+    let layout = repo::change_layout(repo::widest(
+        scan.assets.iter().map(|asset| asset.name.as_str()),
+    ));
     let mut skipped = 0usize;
     for profile in &target.coding_agents {
         let mut tagged = scan
@@ -132,7 +135,11 @@ fn deploy_assets(
                         if let Some(message) = added.take() {
                             eprintln!("{message}");
                         }
-                        repo::print_change(action, &target.records(&config)[index])?;
+                        repo::print_change(
+                            action,
+                            &target.records(&config)[index],
+                            layout.as_ref(),
+                        )?;
                         report.written(profile.id);
                     }
                 },
@@ -460,6 +467,18 @@ fn list_records(target: &TargetDir, report: &mut Report) -> Result<()> {
         eprintln!("no assets deployed");
         return Ok(());
     }
+    let layout = Layout::on_terminal(
+        vec![
+            repo::widest(records.iter().map(|record| record.coding_agent.as_str())),
+            repo::KIND_WIDTH,
+            repo::widest(records.iter().map(|record| record.name.as_str())),
+            repo::widest(records.iter().map(|record| record.alias.as_str())),
+            "off".len(),
+            repo::widest(records.iter().map(|record| short(&record.commit))),
+            0,
+        ],
+        1,
+    );
     for record in records {
         let flags = match target.inspect(&config, record) {
             Ok(state) => state.flags(),
@@ -468,15 +487,18 @@ fn list_records(target: &TargetDir, report: &mut Report) -> Result<()> {
                 "unknown".to_owned()
             }
         };
-        repo::print_row(format_args!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{flags}",
-            record.coding_agent,
-            record.kind,
-            record.name,
-            record.alias,
-            if record.active { "on" } else { "off" },
-            short(&record.commit),
-        ))?;
+        repo::print_asset_row(
+            layout.as_ref(),
+            &[
+                &record.coding_agent,
+                &record.kind.to_string(),
+                &record.name,
+                &record.alias,
+                if record.active { "on" } else { "off" },
+                short(&record.commit),
+                &flags,
+            ],
+        )?;
     }
     Ok(())
 }

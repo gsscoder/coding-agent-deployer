@@ -57,6 +57,12 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
             state::sample(&format!("cadep deploy {alias} {}{quoted}", target.key))
         ));
     }
+    let layout = repo::change_layout(repo::widest(
+        target
+            .records(&config)
+            .iter()
+            .map(|record| record.name.as_str()),
+    ));
     let mut index = 0;
     for step in steps {
         let subject = target::subject(&target.records(&config)[index]);
@@ -65,19 +71,19 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
             Ok(Applied::Skipped) => report.skipped(),
             Ok(Applied::Repinned) => {
                 config.save(&config_path)?;
-                repo::print_change("repinned", &target.records(&config)[index])?;
+                repo::print_change("repinned", &target.records(&config)[index], layout.as_ref())?;
                 report.updated();
             }
             Ok(Applied::Written(id)) => {
                 config.save(&config_path)?;
-                repo::print_change("written", &target.records(&config)[index])?;
+                repo::print_change("written", &target.records(&config)[index], layout.as_ref())?;
                 report.written(&id);
             }
             Ok(Applied::Restored {
                 coding_agent,
                 action,
             }) => {
-                repo::print_change(action, &target.records(&config)[index])?;
+                repo::print_change(action, &target.records(&config)[index], layout.as_ref())?;
                 report.written(&coding_agent);
             }
             Ok(Applied::Diverged(conflict)) => {
@@ -86,7 +92,7 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
             }
             Ok(Applied::Removed { record, deleted }) => {
                 config.save(&config_path)?;
-                repo::print_change("removed", &record)?;
+                repo::print_change("removed", &record, layout.as_ref())?;
                 if deleted {
                     report.deleted(&record.coding_agent);
                 } else {
