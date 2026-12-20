@@ -1,6 +1,6 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-0.2.0-blue)
+![version](https://img.shields.io/badge/version-0.2.4-blue)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
@@ -123,7 +123,7 @@ cadep undeploy cc-agents .
 | `cadep repo show <alias>` | List the assets of a source; invalid assets show the reason |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Use it to pin a tag or a commit SHA. Projects do not change until you run `update`. Not for a local folder |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <source> <target> [[<kind>:]<pattern>...] [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets whose names match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias, separated by tabs. Skipped assets and errors get no row |
+| `cadep deploy <source> <target> [[<kind>:][<folder>/...]<name>...] [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets that match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. A folder part limits a pattern to source folders (see "Folder patterns"). `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias, separated by tabs. Skipped assets and errors get no row |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing` |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
@@ -141,7 +141,7 @@ There is no `--dry-run`. You can always restore deployed files from their source
 
 ## Patterns
 
-- A pattern matches the whole asset name: `review` matches only `review`, not `code-review`
+- A pattern matches the whole asset name: `review` matches only `review`, not `code-review`. In `deploy`, a pattern can also have a folder part (see "Folder patterns")
 - `*` matches any characters, also none; `?` matches exactly one character
 - More than one pattern: `cadep` uses all assets that match any of them
 - A pattern that matches no asset is an error
@@ -162,7 +162,43 @@ cadep set-asset agent . off 'test-*' 'task-?'
 cadep deploy <source> . 'agent:*' 'skill:review-*'
 ```
 
-`set-asset` does not take the prefix; it has the `<kind>` argument.
+`set-asset` does not take the prefix; it has the `<kind>` argument. It also takes no folder part: its patterns match names only.
+
+### Folder patterns
+
+A `deploy` pattern can select assets by their folder in the source. The syntax is:
+
+```
+[<kind>:][<folder>/...]<name>
+```
+
+- A pattern without `/` matches the name in all folders
+- `<name>` matches the asset name. For an agent, this is the `name` in its frontmatter, not the file name
+- The folder part matches the parent path of the asset. The parent of an agent is the directory of its `.md` file. The parent of a skill is the directory that contains the skill directory: for `skills/implement/x/SKILL.md`, it is `skills/implement`
+- The match is on the end of the parent path, on full folder names: `implement/*` matches in `agents/implement` and in `skills/implement`; `plement/*` does not match them
+- `*` and `?` stay in one folder or name. A `**` folder matches zero or more folders
+- A `**` at the end of a pattern means all assets at any depth: `implement/**`
+- The match is not case-sensitive, also for folder names
+- A pattern with an empty part, such as `implement/`, `/x`, or `a//b`, matches nothing, so `deploy` reports an error
+
+For an agent `x` in `agents/implement` and an agent `y` in `agents/implement/specialists`:
+
+| Pattern | `x` | `y` |
+|---|---|---|
+| `implement/*` | yes | no |
+| `implement/**` | yes | yes |
+| `specialists/*` | no | yes |
+| `agents/**/y` | no | yes |
+
+```
+cadep deploy <source> . 'implement/*'                   # agents and skills directly in an implement folder
+cadep deploy <source> . 'agent:implement/**'            # agents in implement and in all folders below it
+cadep deploy <source> . 'skill:skills/implement/*'      # skills directly in skills/implement
+```
+
+`update` uses the folder part too: after this `deploy`, it reports only new assets that match the stored patterns.
+
+A folder part does not solve duplicate names: two assets of the same kind with the same name are both invalid, also when they are in different folders.
 
 ## Interactive mode
 

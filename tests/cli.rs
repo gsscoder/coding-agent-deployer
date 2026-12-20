@@ -3315,6 +3315,88 @@ fn update_with_a_kind_pick_suggests_only_new_assets_of_that_kind() {
 }
 
 #[test]
+fn update_with_a_folder_pick_suggests_only_new_assets_directly_in_that_folder() {
+    // `implement/*` takes one folder level, on deploy and on the hint of update
+    let env = Env::new();
+    let source = common::Source::new();
+    source.commit(
+        &[
+            (
+                "agents/implement/coder.md",
+                b"---\nname: coder\ndescription: writes code\n---\n",
+            ),
+            (
+                "agents/implement/specialists/expert.md",
+                b"---\nname: expert\ndescription: knows one stack\n---\n",
+            ),
+            (
+                "skills/implement/build/SKILL.md",
+                b"---\nname: build\ndescription: builds code\n---\n",
+            ),
+            (
+                "skills/implement/specialists/tune/SKILL.md",
+                b"---\nname: tune\ndescription: tunes code\n---\n",
+            ),
+        ],
+        &[],
+    );
+    let added = env.run(&["repo", "add", "src", &source.url()]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let target = claude_target();
+    let dir = path_str(target.path());
+
+    let deployed = env.run(&["deploy", "src", dir, "implement/*"]);
+    assert_eq!(code(&deployed), 0, "{}", stderr(&deployed));
+    assert!(
+        stderr(&deployed).contains(&summary(2, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    let claude = target.path().join(".claude");
+    assert_eq!(names(&claude.join("agents")), ["coder.md"]);
+    assert_eq!(names(&claude.join("skills")), ["build"]);
+    assert_eq!(record_keys(&env), ["agent coder src", "skill build src"]);
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "src": ["implement/*"] })
+    );
+
+    source.commit(
+        &[(
+            "agents/implement/specialists/other.md",
+            b"---\nname: other\ndescription: does other\n---\n",
+        )],
+        &[],
+    );
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert!(
+        !stderr(&updated).contains("new assets"),
+        "{}",
+        stderr(&updated)
+    );
+
+    source.commit(
+        &[(
+            "agents/implement/tester.md",
+            b"---\nname: tester\ndescription: tests code\n---\n",
+        )],
+        &[],
+    );
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let suggestion = format!(
+        "new assets in src: run cadep deploy src {} 'implement/*'\n",
+        target_key(target.path())
+    );
+    assert!(
+        stderr(&updated).contains(&suggestion),
+        "{}",
+        stderr(&updated)
+    );
+}
+
+#[test]
 fn deploy_with_patterns_after_a_full_deploy_adds_no_pick() {
     // records without an entry come from a full deploy; a later pick must not narrow its hint
     let env = Env::new();

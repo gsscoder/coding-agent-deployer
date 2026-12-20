@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agents::{PROFILES, Profile};
 use crate::git;
-use crate::state::{self, Config, Kind, Record, RepoEntry, Target, short};
+use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Target, short};
 
 /// The target directory of one target command
 pub struct TargetDir {
@@ -380,15 +380,46 @@ pub fn matches_pattern(pattern: &str, name: &str) -> bool {
     glob(&pattern, &name)
 }
 
-/// Spec "Pattern" with an optional kind prefix: `[<kind>:]<pattern>`; all text before the first
-/// `:` is the kind, case-insensitive; an unknown kind matches nothing
-pub fn matches_asset(pattern: &str, kind: Kind, name: &str) -> bool {
-    match pattern.split_once(':') {
+/// Spec "Pattern" of `deploy`: `[<kind>:][<folder>/...]<name>`, case-insensitive; all text before
+/// the first `:` is the kind, an unknown kind matches nothing. The folders match the end of the
+/// parent path of the asset: a `**` folder matches zero or more folders, a last segment `**`
+/// matches every asset at any depth; an empty segment matches nothing
+pub fn matches_asset(pattern: &str, asset: &Asset) -> bool {
+    let pattern = match pattern.split_once(':') {
         Some((prefix, rest)) => {
-            <Kind as clap::ValueEnum>::from_str(prefix, true).is_ok_and(|parsed| parsed == kind)
-                && matches_pattern(rest, name)
+            if !<Kind as clap::ValueEnum>::from_str(prefix, true)
+                .is_ok_and(|kind| kind == asset.kind)
+            {
+                return false;
+            }
+            rest
         }
-        None => matches_pattern(pattern, name),
+        None => pattern,
+    };
+    // the last part of the path is the skill root or the agent file: the asset name replaces it
+    let path = asset.path.to_lowercase();
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    // valid names are lowercase; an invalid name keeps the case of the source
+    let name = asset.name.to_lowercase();
+    parts.push(&name);
+    // the leading `**` anchors the pattern at the end of the path
+    let mut segments: Vec<&str> = std::iter::once("**").chain(pattern.split('/')).collect();
+    // a last `**` stands for folders, so a name must follow
+    if segments.ends_with(&["**"]) {
+        segments.push("*");
+    }
+    matches_segments(&segments, &parts)
+}
+
+/// `**` matches zero or more parts, each other segment one part
+fn matches_segments(segments: &[&str], parts: &[&str]) -> bool {
+    match segments.split_first() {
+        None => parts.is_empty(),
+        Some((&"**", rest)) => (0..=parts.len()).any(|skip| matches_segments(rest, &parts[skip..])),
+        Some((segment, rest)) => parts.split_first().is_some_and(|(part, tail)| {
+            matches_pattern(segment, part) && matches_segments(rest, tail)
+        }),
     }
 }
 
@@ -694,6 +725,16 @@ mod tests {
         }
     }
 
+    fn asset(kind: Kind, name: &str, path: &str) -> Asset {
+        Asset {
+            kind,
+            name: name.to_owned(),
+            path: path.to_owned(),
+            tags: Vec::new(),
+            invalid: None,
+        }
+    }
+
     #[test]
     fn pattern_with_a_kind_matches_only_that_kind() {
         for (pattern, kind, name, expected) in [
@@ -706,9 +747,59 @@ mod tests {
             ("agent:task-*", Kind::Agent, "task-builder", true),
         ] {
             assert_eq!(
-                matches_asset(pattern, kind, name),
+                matches_asset(pattern, &asset(kind, name, name)),
                 expected,
                 "{pattern} {kind} {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_with_folders_matches_the_end_of_the_parent_path() {
+        let direct = asset(Kind::Agent, "x", "agents/implement/x.md");
+        let nested = asset(Kind::Agent, "y", "agents/implement/specialists/y.md");
+        let skill = asset(Kind::Skill, "s", "skills/implement/s");
+        let root = asset(Kind::Skill, "r", "");
+        let top = asset(Kind::Skill, "t", "t");
+        let capitals = asset(Kind::Agent, "Big", "Agents/Implement/big.md");
+        for (pattern, asset, expected) in [
+            ("implement/*", &direct, true),
+            ("implement/*", &nested, false),
+            ("implement/**", &direct, true),
+            ("implement/**", &nested, true),
+            ("specialists/*", &direct, false),
+            ("specialists/*", &nested, true),
+            ("implement/x", &direct, true),
+            ("implement/y", &direct, false),
+            ("agents/**/y", &nested, true),
+            ("agents/**/x", &direct, true),
+            ("agents/**", &nested, true),
+            ("**/*", &root, true),
+            ("**", &root, true),
+            ("agents/implement/*", &direct, true),
+            ("skills/implement/*", &skill, true),
+            ("skills/implement/*", &direct, false),
+            ("imp*/?", &direct, true),
+            ("agents/*", &nested, false),
+            ("plement/*", &direct, false),
+            ("IMPLEMENT/X", &direct, true),
+            ("implement/big", &capitals, true),
+            ("skills/*", &root, false),
+            ("skills/*", &top, false),
+            ("implement/", &direct, false),
+            ("/x", &direct, false),
+            ("/*", &root, false),
+            ("agents//x", &direct, false),
+            ("implement//**", &direct, false),
+            ("agent:implement/*", &direct, true),
+            ("skill:implement/*", &direct, false),
+            ("skill:implement/*", &skill, true),
+        ] {
+            assert_eq!(
+                matches_asset(pattern, asset),
+                expected,
+                "{pattern} {}",
+                asset.path
             );
         }
     }

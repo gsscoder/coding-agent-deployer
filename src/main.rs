@@ -31,7 +31,9 @@ enum Command {
     Repo(RepoCommand),
     /// Deploy assets of a source (alias, URL, owner/repo, or path) into a target: all, or those
     /// that match the patterns (quote the patterns; an optional `<kind>:` prefix, agent or skill,
-    /// limits a pattern to that kind); a source that is not registered is registered
+    /// limits a pattern to that kind; an optional `<folder>/` part, as in `implement/*`, limits it
+    /// to assets in that folder, `implement/**` includes nested folders); a source that is not
+    /// registered is registered
     Deploy {
         source: String,
         target: PathBuf,

@@ -50,7 +50,7 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
             .into_iter()
             .flatten()
             .filter(|pattern| selects(target, scan, pattern))
-            .map(|pattern| format!(" '{pattern}'"))
+            .map(|pattern| format!(" {}", quote(pattern)))
             .collect();
         new_assets.push(format!(
             "new assets in {alias}: run {}",
@@ -303,7 +303,7 @@ fn apply(
 fn selects(target: &TargetDir, scan: &Scan, pattern: &str) -> bool {
     scan.assets.iter().any(|asset| {
         asset.tags.iter().any(|tag| target.has_coding_agent(tag))
-            && target::matches_asset(pattern, asset.kind, &asset.name)
+            && target::matches_asset(pattern, asset)
     })
 }
 
@@ -319,7 +319,7 @@ fn has_new_assets(
         patterns.is_none_or(|patterns| {
             patterns
                 .iter()
-                .any(|pattern| target::matches_asset(pattern, asset.kind, &asset.name))
+                .any(|pattern| target::matches_asset(pattern, asset))
         })
     };
     target.coding_agents.iter().any(|profile| {
@@ -333,4 +333,21 @@ fn has_new_assets(
                 })
         })
     })
+}
+
+/// `pattern` as one argument for bash and PowerShell
+fn quote(pattern: &str) -> String {
+    let mark = if pattern.contains('\'') { '"' } else { '\'' };
+    format!("{mark}{pattern}{mark}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_uses_double_quotes_only_for_a_single_quote() {
+        assert_eq!(quote("review-*"), "'review-*'");
+        assert_eq!(quote("team's/*"), "\"team's/*\"");
+    }
 }

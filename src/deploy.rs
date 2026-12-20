@@ -82,7 +82,7 @@ fn deploy_assets(
         patterns.is_empty()
             || selecting
                 .iter()
-                .any(|pattern| matches_asset(pattern, asset.kind, &asset.name))
+                .any(|pattern| matches_asset(pattern, asset))
     };
     let layout = repo::change_layout(repo::widest(
         scan.assets.iter().map(|asset| asset.name.as_str()),
@@ -260,12 +260,7 @@ enum PatternMatch<'a> {
 
 /// Case of `pattern` among `assets`; `present`: ids of the coding agents present in the target
 fn classify<'a>(assets: &'a [Asset], present: &[&str], pattern: &str) -> PatternMatch<'a> {
-    let matched = || {
-        assets
-            .iter()
-            // valid names are lowercase; an invalid name keeps the case of the source
-            .filter(|asset| matches_asset(pattern, asset.kind, &asset.name.to_lowercase()))
-    };
+    let matched = || assets.iter().filter(|asset| matches_asset(pattern, asset));
     // only valid assets have tags
     let for_present = |asset: &Asset| asset.tags.iter().any(|tag| present.contains(&tag.as_str()));
     if matched().any(for_present) {
