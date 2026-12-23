@@ -2,7 +2,7 @@
 
 ![version](https://img.shields.io/badge/version-0.2.4-blue)
 
-**Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories into your projects, and keeps track of them.
+**Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories or local folders into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
 
 ## Requirements
@@ -116,21 +116,21 @@ cadep undeploy cc-agents .
 
 ## Commands
 
-`<target>` is the project directory; `.` is the current directory. Each target command first prints a header with the target and the coding agents found in it, and ends with a summary line.
+`<target>` is the project directory; `.` is the current directory. Each target command first prints a header with the target and the coding agents found in it, and ends with a summary line. Data rows are aligned in columns (and colored) on a terminal; when you pipe or redirect them, tabs separate the columns.
 
 | Command | What it does |
 |---|---|
-| `cadep repo add <alias> <url> [--ref <ref>]` | Register a source, fetch it, and scan it. `<url>` is a URL, `owner/repo`, or a local folder. Without `--ref`, `cadep` uses the remote HEAD. A local folder has no ref: `--ref` is an error |
+| `cadep repo add <alias> <url> [--ref <ref>]` | Register a source, fetch it, and scan it. `<url>` is a URL, `owner/repo`, or a local folder. Without `--ref`, `cadep` uses the remote HEAD. A local folder has no ref: `--ref` is an error. A URL that is already registered is an error |
 | `cadep repo list` | List the registered sources: alias, URL or folder path, ref (`-` for a local folder), commit, skill count and agent count per coding agent |
 | `cadep repo show <alias>` | List the assets of a source; invalid assets show the reason |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Use it to pin a tag or a commit SHA. Projects do not change until you run `update`. Not for a local folder |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <source> <target> [[<kind>:][<folder>/...]<name>...] [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets that match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. A folder part limits a pattern to source folders (see "Folder patterns"). `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias, separated by tabs. Skipped assets and errors get no row |
+| `cadep deploy <source> <target> [[<kind>:][<folder>/...]<name>...] [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets that match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. A folder part limits a pattern to source folders (see "Folder patterns"). `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias. Skipped assets and errors get no row |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
-| `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing` |
+| `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing`, or `unknown` when `cadep` cannot check the files (with a warning) |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
 | `cadep set-asset <kind> <target> <on\|off> <pattern>... [--force]` | Turn on or off the assets of one kind whose names match the patterns |
-| `cadep update <target> [--force]` | Fetch each source that has tracked assets in the target, once per run, and move those assets to the fetched commit. Prints one row per source (the alias with the old and new short commit, or `up to date`), then one row per changed asset (`written`, `repinned`, `removed`, `restored`, or `overwritten`). `update` also checks the files of each asset that is on and whose commit did not move: it writes missing files again (`restored`). When you changed files, also when others are missing, it prints a warning and skips the asset; the exit code stays 0. With `--force`, it writes the asset again (`overwritten`). Assets that are off, or whose coding agent folder is deleted, are not checked. When the fetch of a source fails, each of its assets is an error and the other sources continue. Assets that are gone from the source are removed, with a warning. New assets in the source are reported, not added; after a `deploy` with patterns, only new assets that match those patterns |
+| `cadep update <target> [--force]` | Fetch each source that has tracked assets in the target, once per run, and move those assets to the fetched commit. Prints one row per source (the alias with the old and new short commit, or `up to date`), then one row per changed asset (`written`, `repinned`, `removed`, `restored`, or `overwritten`). `update` also checks the files of each asset that is on and whose commit did not move: it writes missing files again (`restored`). When you changed files, also when others are missing, it prints a warning and skips the asset; the exit code stays 0. With `--force`, it writes the asset again (`overwritten`). Assets that are off, or whose coding agent folder is deleted, are not checked. When the commit of an asset that is on moved, or the asset is gone, and you changed its files, it is an error (exit code 1) unless you use `--force`. When the fetch of a source fails, each of its assets is an error and the other sources continue. Assets that are gone from the source, or invalid in it, are removed, with a warning. New assets in the source are reported, not added. When your first `deploy` of the source into the project used patterns, only new assets that match the patterns of your deploys are reported (see "Patterns") |
 
 `--force` overrides only two conflicts:
 
@@ -155,7 +155,7 @@ There is no `--dry-run`. You can always restore deployed files from their source
 - An unknown kind, such as `agents:*`, is a usage error (exit code 2)
 - A pattern that matches no asset, or only invalid assets, is an error. `deploy` still copies the assets of the other patterns
 - A pattern that matches only assets for a coding agent whose folder is not in the project stops `deploy` before any change
-- `deploy` without patterns copies all assets of the source, and `update` then reports all new assets again
+- `deploy` without patterns copies all assets of the source, and `update` then reports all new assets. A later `deploy` with patterns does not limit the report again while the project has assets of the source
 
 Always put patterns in quotes. Shells such as bash expand `*` and `?` against the files in the current directory before `cadep` sees them:
 
@@ -198,13 +198,13 @@ cadep deploy <source> . 'agent:implement/**'            # agents in implement an
 cadep deploy <source> . 'skill:skills/implement/*'      # skills directly in skills/implement
 ```
 
-`update` uses the folder part too: after this `deploy`, it reports only new assets that match the stored patterns.
+`update` uses the folder part too: when `cadep` stores the patterns of a `deploy` (see above), `update` reports only new assets that match them.
 
 A folder part does not solve duplicate names: two assets of the same kind with the same name are both invalid, also when they are in different folders.
 
 ## Interactive mode
 
-`cadep set-asset <kind> <target>` without `on` or `off` shows a list with one row per asset name. Each row shows the name, the alias, and the flags `changed` or `missing`.
+`cadep set-asset <kind> <target>` without `on` or `off` shows a list with one row per asset name. Each row shows the name, the alias, and the flags `changed`, `missing`, or `unknown`.
 
 - A checked row is on. A row starts checked when all its copies are on
 - Space checks or unchecks a row. Enter confirms. Esc or `q` cancels without changes
@@ -242,7 +242,7 @@ cadep deploy my-assets .
 | Scan cache | `<cache>/cadep/repos/<key>.scan.json` | `CADEP_CACHE_DIR` |
 
 - `<cache>` is the user cache directory: `%LOCALAPPDATA%` on Windows, `$XDG_CACHE_HOME` or `~/.cache` on Linux
-- `<key>` is the source URL with each character other than letters, digits, `.`, `_`, and `-` replaced by `_`
+- `<key>` is the source URL without credentials, with each character other than letters, digits, `.`, `_`, and `-` replaced by `_`, then `-` and a 16-digit hash of that URL
 - `CADEP_HOME_DIR` replaces the home directory
 - The overrides are for test isolation
 - You can delete the cache; `cadep` builds it again. Do not delete the config: it is the only record of your tracked assets
@@ -269,7 +269,12 @@ You do not tell `cadep` where the assets are. It scans the source:
 - Skill: a directory that contains `SKILL.md`. The skill is the full directory. A `SKILL.md` in a subdirectory of a skill is part of that skill. The `name` in the `SKILL.md` frontmatter must be the directory name, and `description` must not be empty
 - Agent: a `.md` file below a directory named `agents`, at any depth, and not inside a skill. Its frontmatter must have `name` and a non-empty `description`
 - Names use lowercase letters, digits, and single hyphens, with a maximum of 64 characters
+- Names that Windows reserves (such as `con` or `com1`) are invalid on all platforms
 - Two assets of the same kind with the same name are both invalid
+- A skill is invalid when its one-line `description` is longer than 1024 characters
+- A skill is invalid when a file path in it is not safe: a part named `.git`, a part with `\` or `:`, a Windows reserved name, a path that is not valid UTF-8, or two paths that differ only in letter case
+- A `SKILL.md` at the root of the source is invalid, because it has no directory name
+- Skills and agents below a directory whose name starts with `.` are ignored. Files inside a skill are not filtered by this rule
 - Symbolic links and submodules are ignored
 
 `cadep` never deploys an invalid asset. Use `cadep repo show <alias>` to see each invalid asset and the reason.
