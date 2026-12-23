@@ -27,6 +27,7 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 | `src/update.rs` | Commands | `update`: `fetch_sources` (one `repo::fetch_scan` per alias with records in the target, alias rows, `repos[].commit`), per-record `plan` → `Step` (includes the file check at an unmoved commit), `apply` → `Applied`, new-asset hint (filtered by `picks`) |
 | `tests/common/mod.rs` | Test fixture | local git repo with given files; `Source::named` sets the repo dir name (derived alias); `Source::url()` = `file://` URL (git source), `Source::path()` = plain folder path (folder source); also mounted as `git::fixture` for unit tests |
 | `tests/cli.rs` | Integration tests | run the built binary against local git repos (`file://`) and plain folders (`plain_folder`, `folder_source`) |
+| `tests/smoke/mod.rs` | Smoke tests | child module of `tests/cli.rs` (`mod smoke;`, reuses its helpers); 6 `#[ignore]` tests: 3 need network (public repo `gsscoder/claude-coding-agents` at tags `v1.4.0`, `v1.5.8`; a missing repo), 3 need a pseudo-terminal (`portable-pty` dev dependency); helpers `blob`, `run_in_terminal` |
 - Split rule (`plan.md`): split a file only past about 600 lines
 
 ## Dependencies
@@ -151,6 +152,7 @@ main
 ## Tests
 - Unit tests: `#[cfg(test)]` modules in `agents.rs`, `deploy.rs`, `git.rs`, `scan.rs`, `set_asset.rs`, `state.rs`, `target.rs`
 - Integration tests: `tests/cli.rs` runs `env!("CARGO_BIN_EXE_cadep")`; each test sets `CADEP_CONFIG_DIR`, `CADEP_CACHE_DIR`, `CADEP_HOME_DIR` to temp dirs; sources are local repos from `tests/common/mod.rs` (`Source::url()` = `file://` URL, a git source; `Source::path()` = plain path, a folder source) and plain folders (`plain_folder`); snapshot unit tests in `git.rs` (Unix-only: symlinks, exec bit, non-UTF-8 name)
+- Smoke tests: `tests/smoke/mod.rs`, ignored by `cargo test`; run with `cargo test --release --test cli -- --ignored` (network, pseudo-terminal); Claude Code loading the assets stays a manual check
 - Checks per change: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
 
 ## Known Ceilings

@@ -18,11 +18,12 @@ Run these from the repository root:
 ```
 cargo build --release    # binary: target/release/cadep (cadep.exe on Windows)
 cargo test               # unit and integration tests; they need git on your PATH
+cargo test --release --test cli -- --ignored    # smoke tests: need network and a terminal API
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The tests use temporary directories and local git repositories. They do not touch your real config or cache.
+The tests use temporary directories and, except for the smoke tests, local git repositories. They do not touch your real config or cache. The smoke tests use a public GitHub repository and a pseudo-terminal. Run them before a release.
 
 On a Windows machine, you can also run the tests on Linux in WSL. The script needs a WSL distribution with Rust installed (rustup). It uses `Ubuntu-22.04` by default and keeps its build files in `~/cadep-target`. Extra arguments go to `cargo test`. On other operating systems, the script stops with an error.
 
@@ -30,6 +31,7 @@ On a Windows machine, you can also run the tests on Linux in WSL. The script nee
 ./tests/run-tests-wsl.ps1                      # all tests
 ./tests/run-tests-wsl.ps1 target_key           # only tests that match a name
 ./tests/run-tests-wsl.ps1 -Distro Debian       # other WSL distribution
+./tests/run-tests-wsl.ps1 --release --test cli '--' --ignored    # smoke tests
 ```
 
 ## Install
