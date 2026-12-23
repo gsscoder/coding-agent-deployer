@@ -1,6 +1,7 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-0.2.4-blue)
+![version](https://img.shields.io/badge/version-1.0.0--alpha-blue)
+[![AI: no slop](https://img.shields.io/badge/AI-no_slop-brightgreen)](#ai--no-slop)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories or local folders into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
@@ -278,6 +279,12 @@ You do not tell `cadep` where the assets are. It scans the source:
 - Symbolic links and submodules are ignored
 
 `cadep` never deploys an invalid asset. Use `cadep repo show <alias>` to see each invalid asset and the reason.
+
+## AI — no slop
+
+Built with AI assistance by an engineer with 25+ years of experience, using
+[scoped agents](https://github.com/gsscoder/claude-coding-agents) and human review
+of every change. If you find AI slop, open an issue: I treat it as a bug.
 
 ## License
 
