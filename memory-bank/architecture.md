@@ -16,7 +16,7 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 | File | Layer | Owns |
 |---|---|---|
 | `src/main.rs` | CLI | `clap` derive types `Cli`, `Command`, `RepoCommand`, `Switch`; state lock and dispatch (`run`); `parse_pattern` (kind prefix check of `deploy` patterns); top-level `error: …` print |
-| `src/state.rs` | Config | serde types `Config`, `RepoEntry`, `Target` (with `picks`), `Record`, `Scan`, `Asset`, `Kind`; env overrides and paths; `cache_key`, `target_key`; `write_json` (temp + rename); `lock`; `short` |
+| `src/state.rs` | Config | serde types `Config`, `RepoEntry`, `Target` (with `picks`), `Record`, `Scan`, `Asset`, `Kind`; env overrides and paths; `cache_key`, `redact`, `printable`, `target_key`; `write_json` (temp + rename); `lock`; `short` |
 | `src/git.rs` | Source access | `expand_shorthand` (existing local dir → canonical path), `same_url`, `is_dir_source`, `is_inside`, `ensure_cache`, `fetch`, `ensure_commit`, `snapshot` (folder → commit; `IGNORED_DIRS`, `add_files`, `hash_file`, `commit_index_info`, `SNAPSHOT_IDENTITY`), `list_tree` (`Tree`), `read_blob`; git-missing error |
 | `src/agents.rs` | Coding agent profiles | `Profile`, static `PROFILES`; name pattern and `check_name`; `is_windows_reserved`; `Frontmatter` key scanner; Claude Code agent check |
 | `src/scan.rs` | Discovery | `scan(tree, read)`: skill roots, agent candidates (both ignored below a directory whose name starts with `.`; skill contents are not filtered), validation, tags, non-UTF-8 paths, duplicates, skill file path safety |
@@ -55,6 +55,7 @@ main
 - `write_json`: pretty JSON to `<path>.tmp`, then rename; creates the parent dir
 - `load_scan`: missing or unparsable file = `None` (stale); `scan_for` rescans when `commit` or `cadep_version` (`CARGO_PKG_VERSION`) differs
 - `target_key`: stored target path; strips `\\?\` and `\\?\UNC\`; `TargetDir::position_in` compares keys case-insensitively on Windows
+- `cache_key`: URL without credentials (`redact`), unsafe characters replaced, then `-<FNV-1a 64 of the redacted URL>`
 - Record location is never stored; `TargetDir::location` derives it from profile, kind, name
 - Folder source: `repos[].url` = canonical absolute path from `expand_shorthand`, `ref` absent; `cache_key` of the path names the cache and scan cache files like for a URL
 - Snapshot scratch files `cadep-snapshot.index`, `cadep-snapshot.index-info` live in the bare cache dir; removed after each snapshot (best effort), a stale index is removed before the next; the fixed names are safe only under `state::lock`
@@ -110,7 +111,7 @@ main
 | Every write or delete stays inside the canonical coding agent folder, never the folder itself | `target::check_inside`, called by `write_file`, `create_dir`, `remove_path`, `write_asset` |
 | Coding agent folder is never created; subfolders are created on demand | `target::create_dir` (recurses only to existing dirs), `coding_agent_folder` |
 | Agent write: temp file `.<name>.md.cadep-tmp`, then rename | `target::write_asset` |
-| Skill write: full tree in `.<name>.cadep-tmp`, remove old dir, rename; leftover temp from an interrupted run is removed first | `target::write_asset` |
+| Skill write: full tree in `.<name>.cadep-tmp`; old entry renamed to `.<name>.cadep-old`, temp renamed in, old deleted (`target::move_into_place`, also for a directory at an agent path); leftovers of an interrupted run are removed first; a failed write removes the temp | `target::write_asset` |
 | Changed files are not overwritten or deleted without `--force` | `TargetDir::check_unchanged` (error); `update::plan` at an unmoved commit (`Step::Diverged`, warning) |
 | Untracked-file conflict blocks unless `--force` | `TargetDir::check_untracked` (`symlink_metadata`, so a dangling link counts) |
 | `--force` never overrides path safety, home refusal, missing coding agent folder | those checks take no `force` argument |

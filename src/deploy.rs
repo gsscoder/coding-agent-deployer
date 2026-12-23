@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -6,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use crate::agents::matches_name_pattern;
 use crate::git;
 use crate::repo::{self, Layout};
-use crate::state::{self, Asset, Config, Record, RepoEntry, Target, sample, short};
+use crate::state::{
+    self, Asset, Config, Record, RepoEntry, Target, printable, redact, sample, short,
+};
 use crate::target::{Report, TargetDir, matches_asset, subject};
 
 /// Hint of the registration errors of a new source
@@ -107,43 +110,46 @@ fn deploy_assets(
                 commit: scan.commit.clone(),
                 active: true,
             };
-            match check_deploy(target, &config, &record, force, replace) {
-                Err(e) => report.error(&subject(&record), e),
-                Ok(Deploy::Skip) => {
+            let checked = check_deploy(target, &config, &record, force, replace);
+            let written = checked.and_then(|deploy| match deploy {
+                Deploy::Skip => Ok(None),
+                Deploy::Write { replaces } => {
+                    target.materialize(&record, &url).map(|()| Some(replaces))
+                }
+            });
+            let replaces = match written {
+                Ok(Some(replaces)) => replaces,
+                Ok(None) => {
                     report.skipped();
                     skipped += 1;
+                    continue;
                 }
-                Ok(Deploy::Write { replaces }) => match target.materialize(&record, &url) {
-                    Err(e) => report.error(&subject(&record), e),
-                    Ok(()) => {
-                        let records = target.records_mut(&mut config);
-                        let (action, index) = match replaces {
-                            Some(index) => {
-                                let old = std::mem::replace(&mut records[index], record);
-                                report.warning(
-                                    &subject(&old),
-                                    format!("replaced the copy from {}", old.alias),
-                                );
-                                ("replaced", index)
-                            }
-                            None => {
-                                records.push(record);
-                                ("written", records.len() - 1)
-                            }
-                        };
-                        config.save(&config_path)?;
-                        if let Some(message) = added.take() {
-                            eprintln!("{message}");
-                        }
-                        repo::print_change(
-                            action,
-                            &target.records(&config)[index],
-                            layout.as_ref(),
-                        )?;
-                        report.written(profile.id);
-                    }
-                },
+                Err(e) => {
+                    report.error(&subject(&record), e);
+                    continue;
+                }
+            };
+            let records = target.records_mut(&mut config);
+            let (action, index) = match replaces {
+                Some(index) => {
+                    let old = std::mem::replace(&mut records[index], record);
+                    report.warning(
+                        &subject(&old),
+                        format!("replaced the copy from {}", old.alias),
+                    );
+                    ("replaced", index)
+                }
+                None => {
+                    records.push(record);
+                    ("written", records.len() - 1)
+                }
+            };
+            config.save(&config_path)?;
+            if let Some(message) = added.take() {
+                eprintln!("{message}");
             }
+            repo::print_change(action, &target.records(&config)[index], layout.as_ref())?;
+            report.written(profile.id);
         }
     }
     if skipped > 0 {
@@ -183,28 +189,30 @@ fn resolve_source(config: &Config, source: &str) -> Result<Source> {
     {
         return Ok(Source::Registered(index));
     }
+    // credentials never reach the alias or a message
+    let shown = redact(&url);
     // last URL part without `.git`, lowercased
-    let last = url
+    let last = shown
         .rsplit_once(['/', '\\', ':'])
-        .map_or(url.as_str(), |(_, last)| last);
+        .map_or(shown.as_ref(), |(_, last)| last);
     let alias = last.strip_suffix(".git").unwrap_or(last).to_lowercase();
     if alias.is_empty() {
         bail!(
-            "cannot register {url}: no repository name in the URL\n  {}",
+            "cannot register {shown}: no repository name in the URL\n  {}",
             repo_add_hint()
         );
     }
     if !matches_name_pattern(&alias) {
         bail!(
-            "cannot register {url} as {alias}: invalid alias: does not match \
+            "cannot register {shown} as {alias}: invalid alias: does not match \
              ^[a-z0-9]+(-[a-z0-9]+)*$\n  {}",
             repo_add_hint()
         );
     }
     if let Some(other) = config.repos.iter().find(|repo| repo.alias == alias) {
         bail!(
-            "cannot register {url} as {alias}: alias already used by {}\n  {}",
-            other.url,
+            "cannot register {shown} as {alias}: alias already used by {}\n  {}",
+            redact(&other.url),
             repo_add_hint()
         );
     }
@@ -226,7 +234,7 @@ fn check_folder_source(source_url: &str, target: &TargetDir) -> Result<()> {
         );
     }
     // `--force` would overwrite the source files, and `undeploy` would delete them
-    if let Some(folder) = agent_folder_holding(source_url, target) {
+    if let Some(folder) = agent_folder_holding(source_url, target)? {
         bail!(
             "cannot deploy {source_url} into {}: the source folder is inside the coding agent folder {}\n  \
              use a source folder outside it",
@@ -237,13 +245,19 @@ fn check_folder_source(source_url: &str, target: &TargetDir) -> Result<()> {
     Ok(())
 }
 
-/// Coding agent folder of `target` that is, or holds, folder `source`
-fn agent_folder_holding(source: &str, target: &TargetDir) -> Option<PathBuf> {
-    target
-        .coding_agents
-        .iter()
-        .map(|profile| Path::new(&target.key).join(profile.folder))
-        .find(|folder| git::is_inside(Path::new(source), folder))
+/// Coding agent folder of `target` that is, or holds, folder `source`; a linked folder is
+/// compared by the directory it points to
+fn agent_folder_holding(source: &str, target: &TargetDir) -> Result<Option<PathBuf>> {
+    for profile in &target.coding_agents {
+        let folder = Path::new(&target.key).join(profile.folder);
+        let resolved = fs::canonicalize(&folder)
+            .with_context(|| format!("cannot resolve {}", folder.display()))?;
+        let resolved = state::target_key(&resolved)?;
+        if git::is_inside(Path::new(source), Path::new(&resolved)) {
+            return Ok(Some(folder));
+        }
+    }
+    Ok(None)
 }
 
 /// What one deploy pattern matches in a scan: the first case that applies
@@ -305,7 +319,10 @@ fn selecting_patterns<'p>(
             PatternMatch::Selects => selecting.push(pattern.as_str()),
             PatternMatch::Invalid(invalid) => {
                 for (name, reason) in invalid {
-                    report.error(pattern, format!("{name} is invalid: {reason}"));
+                    report.error(
+                        pattern,
+                        format!("{} is invalid: {}", printable(name), printable(reason)),
+                    );
                 }
             }
             PatternMatch::NoMatch => report.error(pattern, "no asset matches"),
@@ -561,11 +578,15 @@ mod tests {
                 url: "git@host:x/New-Repo.git".to_owned()
             }
         );
-        for url in ["https://host/x/", "https://host/x/.git"] {
+        for (url, shown) in [
+            ("https://host/x/", "https://host/x/"),
+            ("https://host/x/.git", "https://host/x/.git"),
+            ("https://user:TOKEN@host/x/", "https://host/x/"),
+        ] {
             assert_eq!(
                 error(url),
                 format!(
-                    "cannot register {url}: no repository name in the URL\n  run {}",
+                    "cannot register {shown}: no repository name in the URL\n  run {}",
                     sample("cadep repo add <alias> <url>")
                 )
             );

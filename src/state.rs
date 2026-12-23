@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -161,6 +162,7 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
             .with_context(|| format!("cannot set permissions of {}", temp.display()))?;
     }
     file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
         .with_context(|| format!("cannot write {}", temp.display()))?;
     fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))
 }
@@ -226,9 +228,13 @@ fn repos_cache_dir() -> Result<PathBuf> {
     Ok(dir.join("repos"))
 }
 
-/// Source URL with each character outside `[A-Za-z0-9._-]` replaced by `_`.
+/// Source URL without credentials, each character outside `[A-Za-z0-9._-]` replaced by `_`, then
+/// `-` and the hash of that URL: distinct URLs that read the same after the replacement get
+/// distinct keys.
 pub fn cache_key(url: &str) -> String {
-    url.chars()
+    let url = redact(url);
+    let name: String = url
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
                 c
@@ -236,7 +242,44 @@ pub fn cache_key(url: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    format!("{name}-{:016x}", fnv1a(url.as_bytes()))
+}
+
+/// 64-bit FNV-1a; the value names files on disk, so it must not change between Rust releases
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// `arg` without the `user[:password]@` part of its URL authority
+pub fn redact(arg: &str) -> Cow<'_, str> {
+    let Some((scheme, rest)) = arg.split_once("://") else {
+        return Cow::Borrowed(arg);
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => Cow::Owned(format!("{scheme}://{}", &rest[at + 1..])),
+        None => Cow::Borrowed(arg),
+    }
+}
+
+/// `text` with each control character shown as its `\u{..}` escape: text of a source must not
+/// drive the terminal or forge rows
+pub fn printable(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_unicode());
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 /// Stored form of a canonical target path: without the Windows verbatim prefix
@@ -344,13 +387,21 @@ mod tests {
     fn cache_key_replaces_unsafe_characters() {
         assert_eq!(
             cache_key("https://github.com/owner/repo.git"),
-            "https___github.com_owner_repo.git"
+            "https___github.com_owner_repo.git-0cc2fca933af9799"
         );
         assert_eq!(
             cache_key("git@github.com:owner/repo.git"),
-            "git_github.com_owner_repo.git"
+            "git_github.com_owner_repo.git-c09d889686960493"
         );
-        assert_eq!(cache_key(r"C:\Repos\my source"), "C__Repos_my_source");
+        assert_eq!(
+            cache_key(r"C:\Repos\my source"),
+            "C__Repos_my_source-60ebbbb137934f2a"
+        );
+        // credentials are not part of the key
+        assert_eq!(
+            cache_key("https://user:TOKEN@github.com/owner/repo.git"),
+            cache_key("https://github.com/owner/repo.git")
+        );
     }
 
     #[test]

@@ -8,12 +8,18 @@ use std::process::Command;
 use tempfile::TempDir;
 
 /// Hides the git configuration of the user and the system from `command` and from the git
-/// processes that it starts, so that a test does not depend on the machine
+/// processes that it starts, so that a test does not depend on the machine. Removes the repository
+/// variables that a git hook sets, so that a test cannot change the repository of the caller
 pub fn isolate_git(command: &mut Command) -> &mut Command {
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("XDG_CONFIG_HOME", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_INDEX_FILE")
 }
 
 pub struct Source {

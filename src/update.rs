@@ -31,32 +31,7 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
     if writes_without_folder {
         return Err(target.missing_folder_error());
     }
-    let picks = target
-        .position_in(&config)
-        .map(|index| &config.targets[index].picks);
-    // hint per alias with new assets
-    let mut new_assets = Vec::new();
-    for (alias, fetched) in &scans {
-        // a failed fetch is already reported by each record of the alias
-        let Ok(scan) = fetched else {
-            continue;
-        };
-        let patterns = picks.and_then(|picks| picks.get(alias)).map(Vec::as_slice);
-        if !has_new_assets(target, records, scan, patterns) {
-            continue;
-        }
-        // a stored pattern that selects no asset anymore would fail the suggested deploy
-        let quoted: String = patterns
-            .into_iter()
-            .flatten()
-            .filter(|pattern| selects(target, scan, pattern))
-            .map(|pattern| format!(" {}", quote(pattern)))
-            .collect();
-        new_assets.push(format!(
-            "new assets in {alias}: run {}",
-            state::sample(&format!("cadep deploy {alias} {}{quoted}", target.key))
-        ));
-    }
+    let new_assets = new_asset_hints(target, &config, &scans);
     let layout = repo::change_layout(repo::widest(
         target
             .records(&config)
@@ -90,7 +65,11 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
                 report.warning(&subject, conflict);
                 report.skipped();
             }
-            Ok(Applied::Removed { record, deleted }) => {
+            Ok(Applied::Removed {
+                record,
+                deleted,
+                reason,
+            }) => {
                 config.save(&config_path)?;
                 repo::print_change("removed", &record, layout.as_ref())?;
                 if deleted {
@@ -98,8 +77,7 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
                 } else {
                     report.updated();
                 }
-                let reason = format!("no longer in {}\n  removed", record.alias);
-                report.warning(&subject, reason);
+                report.warning(&subject, format!("{reason}\n  removed"));
                 // the next record moved to `index`
                 continue;
             }
@@ -110,6 +88,44 @@ fn update_records(target: &TargetDir, force: bool, report: &mut Report) -> Resul
         eprintln!("{hint}");
     }
     Ok(())
+}
+
+/// Hint per alias of `scans` with new assets: the `deploy` command that adds them
+fn new_asset_hints(
+    target: &TargetDir,
+    config: &Config,
+    scans: &BTreeMap<String, Result<Scan>>,
+) -> Vec<String> {
+    let records = target.records(config);
+    let picks = target
+        .position_in(config)
+        .map(|index| &config.targets[index].picks);
+    let mut hints = Vec::new();
+    for (alias, fetched) in scans {
+        // a failed fetch is already reported by each record of the alias
+        let Ok(scan) = fetched else {
+            continue;
+        };
+        let patterns = picks.and_then(|picks| picks.get(alias)).map(Vec::as_slice);
+        if !has_new_assets(target, records, scan, patterns) {
+            continue;
+        }
+        // a stored pattern that selects no asset anymore would fail the suggested deploy
+        let quoted: String = patterns
+            .into_iter()
+            .flatten()
+            .filter(|pattern| selects(target, scan, pattern))
+            .map(|pattern| format!(" {}", quote(pattern)))
+            .collect();
+        hints.push(format!(
+            "new assets in {alias}: run {}",
+            state::sample(&format!(
+                "cadep deploy {alias} {}{quoted}",
+                quote(&target.key)
+            ))
+        ));
+    }
+    hints
 }
 
 /// What `update` does with one record
@@ -127,8 +143,8 @@ enum Step {
         commit: String,
         path: String,
     },
-    /// Asset gone or no longer tagged for the record coding agent
-    Drop,
+    /// Asset gone, invalid, or no longer tagged for the record coding agent: why
+    Drop(String),
 }
 
 /// What `apply` did with one record
@@ -149,6 +165,7 @@ enum Applied {
     Removed {
         record: Record,
         deleted: bool,
+        reason: String,
     },
 }
 
@@ -225,8 +242,24 @@ fn plan(
             commit: scan.commit.clone(),
             path: asset.path.clone(),
         },
-        None => Step::Drop,
+        None => Step::Drop(drop_reason(scan, record)),
     })
+}
+
+/// Why `scan` has no asset for `record`
+fn drop_reason(scan: &Scan, record: &Record) -> String {
+    // an invalid asset can lose its name, but keeps its path
+    let invalid = scan
+        .assets
+        .iter()
+        .filter(|asset| {
+            asset.kind == record.kind && (asset.path == record.path || asset.name == record.name)
+        })
+        .find_map(|asset| asset.invalid.as_deref());
+    match invalid {
+        Some(reason) => format!("invalid in {}: {}", record.alias, state::printable(reason)),
+        None => format!("no longer in {}", record.alias),
+    }
 }
 
 /// Step of `record` whose commit did not move: only the files of an active record in a present
@@ -284,7 +317,7 @@ fn apply(
             }
             Ok(Applied::Written(record.coding_agent.clone()))
         }
-        Step::Drop => {
+        Step::Drop(reason) => {
             target.check_unchanged(config, record, force)?;
             let deleted = if record.active {
                 target.dematerialize(record)?
@@ -294,6 +327,7 @@ fn apply(
             Ok(Applied::Removed {
                 record: target.records_mut(config).remove(index),
                 deleted,
+                reason,
             })
         }
     }
@@ -335,10 +369,10 @@ fn has_new_assets(
     })
 }
 
-/// `pattern` as one argument for bash and PowerShell
-fn quote(pattern: &str) -> String {
-    let mark = if pattern.contains('\'') { '"' } else { '\'' };
-    format!("{mark}{pattern}{mark}")
+/// `text` as one argument for bash and PowerShell
+fn quote(text: &str) -> String {
+    let mark = if text.contains('\'') { '"' } else { '\'' };
+    format!("{mark}{text}{mark}")
 }
 
 #[cfg(test)]

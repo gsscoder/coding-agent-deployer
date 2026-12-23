@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agents::{PROFILES, Profile};
 use crate::git;
-use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Target, short};
+use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Target, printable, short};
 
 /// The target directory of one target command
 pub struct TargetDir {
@@ -52,8 +52,11 @@ impl TargetDir {
     pub fn absent(target: &Path) -> Result<Self> {
         // ponytail: links and short names are not resolved (spec ceiling), so the user types the
         // regular full path; canonicalize the longest existing ancestor if that is not enough
-        let root = std::path::absolute(target)
-            .with_context(|| format!("cannot resolve target {}", target.display()))?;
+        let root: PathBuf = std::path::absolute(target)
+            .with_context(|| format!("cannot resolve target {}", target.display()))?
+            // drops a trailing separator, which no stored key has; a root path keeps its own
+            .components()
+            .collect();
         Ok(Self {
             key: state::target_key(&root)?,
             root,
@@ -151,7 +154,7 @@ impl TargetDir {
         if !record.active {
             return Ok(FileState::default());
         }
-        detect(&self.location(record)?, &read_asset(record, url)?)
+        detect(&self.location(record)?, &read_asset(record, url)?).map_err(escaped)
     }
 
     /// Changed-file conflict: error when active `record` is changed, unless `force`; the source
@@ -206,7 +209,7 @@ impl TargetDir {
             .coding_agent_folder(record)?
             .ok_or_else(|| self.missing_folder_error())?;
         let files = read_asset(record, url)?;
-        write_asset(&folder, &self.location(record)?, &files)
+        write_asset(&folder, &self.location(record)?, &files).map_err(escaped)
     }
 
     /// Deletes the files of `record`; true when there were files to delete; absent files (or
@@ -228,6 +231,11 @@ impl TargetDir {
             .with_context(|| format!("cannot resolve {}", folder.display()))?;
         Ok(Some(canonical))
     }
+}
+
+/// `error` on one line with its control characters escaped, for errors that name source file paths
+fn escaped(error: anyhow::Error) -> anyhow::Error {
+    anyhow!("{}", printable(&format!("{error:#}")))
 }
 
 /// Change detection result of one record
@@ -472,7 +480,7 @@ fn read_asset(record: &Record, url: &str) -> Result<AssetFiles> {
     let not_found = || {
         anyhow!(
             "{} not found at commit {}",
-            record.path,
+            printable(&record.path),
             short(&record.commit)
         )
     };
@@ -531,6 +539,8 @@ fn compare(path: &Path, blob: &Blob, state: &mut FileState) -> Result<()> {
     match fs::read(path) {
         Ok(bytes) => state.changed |= bytes != blob.bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => state.missing = true,
+        // a directory in place of the file, or a file in place of one of its directories
+        Err(e) if e.kind() == ErrorKind::NotADirectory || path.is_dir() => state.changed = true,
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
     Ok(())
@@ -568,32 +578,60 @@ fn join_relative(dir: &Path, relative: &str) -> PathBuf {
 }
 
 /// Spec "Writes": agent = temp file next to `location`, then rename; skill = full tree in
-/// `.<name>.cadep-tmp` next to `location`, then remove the old directory and rename
+/// `.<name>.cadep-tmp` next to `location`, then swap it in. A failed write removes the temp
 fn write_asset(folder: &Path, location: &Path, files: &AssetFiles) -> Result<()> {
     let (Some(dir), Some(name)) = (location.parent(), location.file_name()) else {
         bail!("invalid asset location {}", location.display());
     };
-    let mut temp_name = OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(".cadep-tmp");
-    let temp = dir.join(temp_name);
-    match files {
-        AssetFiles::Agent(blob) => write_file(folder, &temp, blob)?,
+    let sibling = |suffix: &str| {
+        let mut sibling_name = OsString::from(".");
+        sibling_name.push(name);
+        sibling_name.push(suffix);
+        dir.join(sibling_name)
+    };
+    let temp = sibling(".cadep-tmp");
+    let staged = match files {
+        AssetFiles::Agent(blob) => write_file(folder, &temp, blob),
         AssetFiles::Skill(files) => {
             // left over by an interrupted run
             remove_path(folder, &temp)?;
-            for (relative, blob) in files {
-                if let Err(error) = write_file(folder, &join_relative(&temp, relative), blob) {
-                    // best effort: the write error is the one to report
-                    let _ = remove_path(folder, &temp);
-                    return Err(error);
-                }
-            }
-            remove_path(folder, location)?;
+            files.iter().try_for_each(|(relative, blob)| {
+                write_file(folder, &join_relative(&temp, relative), blob)
+            })
         }
+    };
+    let written =
+        staged.and_then(|()| move_into_place(folder, &temp, location, &sibling(".cadep-old")));
+    if written.is_err() {
+        // best effort: the write error is the one to report
+        let _ = remove_path(folder, &temp);
     }
+    written
+}
+
+/// Renames `temp` to `location`. A file replaces a file in one rename; any other old entry moves
+/// to `aside` first and is deleted last, so a failed rename leaves it at `location`
+fn move_into_place(folder: &Path, temp: &Path, location: &Path, aside: &Path) -> Result<()> {
     check_entry_inside(folder, location)?;
-    fs::rename(&temp, location).with_context(|| format!("cannot replace {}", location.display()))
+    // left over by an interrupted run
+    remove_path(folder, aside)?;
+    let rename = || {
+        fs::rename(temp, location).with_context(|| format!("cannot replace {}", location.display()))
+    };
+    match fs::symlink_metadata(location) {
+        Ok(old) if old.is_dir() || temp.is_dir() => {}
+        _ => return rename(),
+    }
+    fs::rename(location, aside)
+        .with_context(|| format!("cannot replace {}", location.display()))?;
+    if let Err(e) = rename() {
+        // best effort: the rename error is the one to report
+        let _ = fs::rename(aside, location);
+        return Err(e);
+    }
+    // the new files are in place: a leftover is removed by the next write
+    let _ = remove_path(folder, aside);
+    Ok(())
 }
 
 /// Writes `blob` at `path`, creating missing parent directories
@@ -885,14 +923,37 @@ mod tests {
         let stale_skill = skills.join(".s.cadep-tmp");
         fs::create_dir_all(&stale_skill).expect("create stale skill temp");
         fs::write(stale_skill.join("stale.md"), b"stale").expect("write stale skill file");
+        // a run stopped between the two renames: the old entry is aside and `location` is absent
+        let stale_old = skills.join(".s.cadep-old");
+        fs::create_dir(&stale_old).expect("create stale old skill");
+        fs::write(stale_old.join("old.md"), b"old").expect("write stale old file");
         let location = skills.join("s");
         let files = skill_files(&[("SKILL.md", b"skill")]);
         write_asset(&folder, &location, &files).expect("write skill");
         assert!(!stale_skill.exists());
+        assert!(!stale_old.exists());
         assert_eq!(
             detect(&location, &files).expect("detect"),
             FileState::default()
         );
+    }
+
+    #[test]
+    fn failed_swap_leaves_the_old_entry_at_its_location() {
+        let (_dir, folder) = folder();
+        let skills = folder.join("skills");
+        let location = skills.join("s");
+        fs::create_dir_all(&location).expect("create old skill");
+        fs::write(location.join("old.md"), b"old").expect("write old file");
+        let aside = skills.join(".s.cadep-old");
+        // the temp does not exist, so the rename to `location` fails after the old entry moved
+        let temp = skills.join(".s.cadep-tmp");
+        assert!(move_into_place(&folder, &temp, &location, &aside).is_err());
+        assert_eq!(
+            fs::read(location.join("old.md")).expect("read old file"),
+            b"old"
+        );
+        assert!(!aside.exists());
     }
 
     #[test]

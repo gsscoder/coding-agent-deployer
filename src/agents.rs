@@ -99,6 +99,8 @@ pub struct Frontmatter<'a>(Vec<Field<'a>>);
 impl<'a> Frontmatter<'a> {
     /// `None` when the text does not start with a `---` line or has no closing `---` line
     pub fn parse(text: &'a str) -> Option<Self> {
+        // a UTF-8 byte order mark is not part of the first line
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = text
             .split('\n')
             .map(|line| line.strip_suffix('\r').unwrap_or(line));
@@ -178,6 +180,8 @@ mod tests {
     fn frontmatter_fields() {
         let cases = [
             ("---\nname: foo\n---\n", "name", Some(("foo", true))),
+            // a byte order mark before the first line
+            ("\u{feff}---\nname: foo\n---\n", "name", Some(("foo", true))),
             ("---\nname: \"foo\"\n---\n", "name", Some(("foo", true))),
             ("---\nname: 'foo'\n---\n", "name", Some(("foo", true))),
             ("---\nname: \"foo'\n---\n", "name", Some(("\"foo'", true))),

@@ -149,12 +149,19 @@ fn check_skill(name: &str, files: &[&str], skill_md: &str) -> Result<(), String>
     {
         return Err(format!("unsafe file path `{file}`"));
     }
+    // each file path and each of its directory prefixes
     let mut seen = HashMap::new();
     for file in files {
-        if let Some(other) = seen.insert(file.to_lowercase(), file) {
-            return Err(format!(
-                "file paths differ only in letter case: `{other}`, `{file}`"
-            ));
+        let ends = file.match_indices('/').map(|(end, _)| end);
+        for end in [file.len()].into_iter().chain(ends) {
+            let path = &file[..end];
+            if let Some(other) = seen.insert(path.to_lowercase(), path)
+                && other != path
+            {
+                return Err(format!(
+                    "file paths differ only in letter case: `{other}`, `{path}`"
+                ));
+            }
         }
     }
     Ok(())
@@ -459,15 +466,21 @@ mod tests {
     #[test]
     fn skill_with_file_paths_that_differ_only_in_case_is_invalid() {
         let skill_md = md("foo");
-        let assets = run(&[
-            ("skills/foo/SKILL.md", &skill_md),
-            ("skills/foo/Sub/a.txt", "x"),
-            ("skills/foo/sub/A.txt", "x"),
-        ]);
-        assert_eq!(
-            assets[0].invalid.as_deref(),
-            Some("file paths differ only in letter case: `Sub/a.txt`, `sub/A.txt`")
-        );
+        let cases = [
+            (["Sub/a.txt", "sub/A.txt"], "`Sub/a.txt`, `sub/A.txt`"),
+            // the files differ, but their directories collide
+            (["Sub/a.txt", "sub/b.txt"], "`Sub`, `sub`"),
+        ];
+        for (files, named) in cases {
+            let [first, second] = files.map(|file| format!("skills/foo/{file}"));
+            let assets = run(&[
+                ("skills/foo/SKILL.md", &skill_md),
+                (&first, "x"),
+                (&second, "x"),
+            ]);
+            let expected = format!("file paths differ only in letter case: {named}");
+            assert_eq!(assets[0].invalid, Some(expected), "{files:?}");
+        }
     }
 
     #[test]

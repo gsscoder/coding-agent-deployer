@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::agents::{PROFILES, matches_name_pattern};
 use crate::git;
 use crate::scan;
-use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Scan, short};
+use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Scan, printable, redact, short};
 use crate::target;
 
 const CADEP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,7 +32,11 @@ pub fn add(alias: &str, url: &str, git_ref: Option<&str>) -> Result<ExitCode> {
         .iter()
         .find(|repo| git::same_url(&repo.url, &url))
     {
-        bail!("url {url} is already registered as `{}`", other.alias);
+        bail!(
+            "url {} is already registered as `{}`",
+            redact(&url),
+            other.alias
+        );
     }
     let scan = fetch_scan(&url, git_ref)?;
     let message = added_message(alias, &scan);
@@ -428,23 +432,6 @@ fn valid_counts(assets: &[Asset]) -> String {
     iter::once(format!("skills={skills}"))
         .chain(agents)
         .collect()
-}
-
-/// `text` with each control character shown as its `\u{..}` escape: text of a source must not
-/// drive the terminal or forge rows
-fn printable(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
-        return Cow::Borrowed(text);
-    }
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_unicode());
-        } else {
-            escaped.push(c);
-        }
-    }
-    Cow::Owned(escaped)
 }
 
 fn ignore_missing(result: io::Result<()>, path: &Path) -> Result<()> {

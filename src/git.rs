@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -7,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::state::{sample, short, target_key};
+use crate::state::{redact, sample, short, target_key};
 
 /// Directory names that are never asset names; a snapshot skips them at any depth
 const IGNORED_DIRS: &[&str] = &[
@@ -168,9 +167,11 @@ pub fn ensure_commit(cache: &Path, url: &str, commit: &str) -> Result<()> {
         if !resnapshot_matches(cache, url, commit)? {
             bail!(
                 "snapshot {} of {url} is gone and the folder changed\n  \
-                 run {}",
+                 run {}\n  \
+                 with no deployment of the source, run {}, then add it again",
                 short(commit),
-                sample("cadep update --force")
+                sample("cadep update <target> --force"),
+                sample("cadep repo remove <alias>")
             );
         }
         return Ok(());
@@ -372,8 +373,7 @@ pub fn read_blob(cache: &Path, commit: &str, path: &str) -> Result<Vec<u8>> {
 }
 
 /// Runs `git -C <cache> <args>` and returns stdout; a non-zero exit is an error with the stderr
-/// text; the error leaves out `-C <cache>`, because the name of the cache holds the source URL
-/// with its credentials
+/// text; the error leaves out `-C <cache>`, an internal path
 fn git(cache: &Path, args: &[&str]) -> Result<Vec<u8>> {
     git_with(cache, args, |_| ())
 }
@@ -399,18 +399,6 @@ fn command_text(args: &[&str]) -> String {
         .join(" ")
 }
 
-/// `arg` without the `user[:password]@` part of its URL authority
-fn redact(arg: &str) -> Cow<'_, str> {
-    let Some((scheme, rest)) = arg.split_once("://") else {
-        return Cow::Borrowed(arg);
-    };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    match rest[..authority_end].rfind('@') {
-        Some(at) => Cow::Owned(format!("{scheme}://{}", &rest[at + 1..])),
-        None => Cow::Borrowed(arg),
-    }
-}
-
 /// Object name that git prints, without the line end
 fn object_name(output: &[u8]) -> String {
     String::from_utf8_lossy(output).trim().to_owned()
@@ -423,6 +411,16 @@ fn run(cache: &Path, args: &[&str]) -> Result<Output> {
 fn run_with(cache: &Path, args: &[&str], setup: impl FnOnce(&mut Command)) -> Result<Output> {
     let mut command = Command::new("git");
     command.arg("-C").arg(cache).args(args);
+    // inherited from a git hook or alias, these redirect the command away from the cache
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_INDEX_FILE",
+    ] {
+        command.env_remove(name);
+    }
     setup(&mut command);
     command.output().map_err(|e| match e.kind() {
         ErrorKind::NotFound => anyhow!("git not found on PATH\n  install git and retry"),

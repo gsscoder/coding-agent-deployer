@@ -265,7 +265,7 @@ fn no_folder_reason(target: &Path) -> String {
 /// Hint of `update` for new assets; `patterns` is empty or starts with a space
 fn new_assets_hint(alias: &str, target: &Path, patterns: &str) -> String {
     format!(
-        "new assets in {alias}: run cadep deploy {alias} {}{patterns}\n",
+        "new assets in {alias}: run cadep deploy {alias} '{}'{patterns}\n",
         target_key(target)
     )
 }
@@ -1132,7 +1132,8 @@ fn undeploy_of_a_deleted_target_dir_removes_its_records_only() {
         key
     };
 
-    let undeployed = env.run(&["undeploy", "src", &arg]);
+    let with_separator = format!("{arg}{}", std::path::MAIN_SEPARATOR);
+    let undeployed = env.run(&["undeploy", "src", &with_separator]);
     assert_eq!(code(&undeployed), 0, "{}", stderr(&undeployed));
     let header = format!("cadep · {arg} · coding agents: none\n");
     assert!(
@@ -1491,21 +1492,37 @@ fn update_at_the_same_commit_without_coding_agent_folder_skips_the_records() {
 }
 
 #[test]
-fn update_does_not_overwrite_a_file_that_replaced_a_skill_folder() {
+fn update_keeps_entries_that_replaced_assets_until_forced() {
     let env = Env::new();
     let (_source, target) = deployed_target(&env);
-    let bar = target.path().join(".claude/skills/bar");
+    let dir = path_str(target.path());
+    let foo = agent_file(&target, "foo");
+    std::fs::remove_file(&foo).expect("delete foo");
+    write_files(&foo, &[("user.txt", b"mine")]);
+    let bar = skill_dir(&target, "bar");
     std::fs::remove_dir_all(&bar).expect("delete bar");
     std::fs::write(&bar, "mine").expect("write bar");
 
-    let updated = env.run(&["update", path_str(target.path())]);
+    let updated = env.run(&["update", dir]);
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let err = stderr(&updated);
     assert!(
-        stderr(&updated).contains("warning: claude-code skill bar: "),
-        "{}",
-        stderr(&updated)
+        err.contains("warning: claude-code agent foo: ")
+            && err.contains("warning: claude-code skill bar: ")
+            && err.contains("errors: 0, warnings: 2\n"),
+        "{err}"
     );
-    assert_eq!(std::fs::read_to_string(&bar).expect("read bar"), "mine");
+    assert_eq!(read(foo.join("user.txt")), b"mine");
+    assert_eq!(read(&bar), b"mine");
+
+    let forced = env.run(&["update", dir, "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
+    assert_eq!(read(&foo), AGENT_FOO);
+    assert_eq!(read(bar.join("SKILL.md")), SKILL_BAR);
+    assert_eq!(read(bar.join("refs/notes.md")), SKILL_BAR_NOTES);
+    let claude = target.path().join(".claude");
+    assert_eq!(names(&claude.join("agents")), ["foo.md"]);
+    assert_eq!(names(&claude.join("skills")), ["bar"]);
 }
 
 // set-asset
@@ -2091,7 +2108,7 @@ fn update_removes_untagged_assets_and_inactive_records_of_gone_assets() {
     assert_eq!(code(&updated), 0, "{}", stderr(&updated));
     let err = stderr(&updated);
     assert!(
-        err.contains("warning: claude-code agent foo: no longer in src\n  removed\n")
+        err.contains("warning: claude-code agent foo: invalid in src: no description\n  removed\n")
             && err.contains("warning: claude-code skill bar: no longer in src\n  removed\n")
             && err.contains(
                 "done: 0 written, 1 deleted, 1 updated, 0 skipped, errors: 0, warnings: 2\n"
@@ -2255,7 +2272,7 @@ fn update_with_a_closed_stdout_pipe_still_saves_the_new_commits() {
 }
 
 #[test]
-fn repo_show_escapes_control_characters_of_the_source() {
+fn repo_show_and_deploy_escape_control_characters_of_the_source() {
     let env = Env::new();
     let source = common::Source::new();
     // a newline in a path: not a valid file name on Windows
@@ -2294,6 +2311,12 @@ fn repo_show_escapes_control_characters_of_the_source() {
             reason(y)
         )
     );
+
+    let target = claude_target();
+    let deployed = env.run(&["deploy", "src", path_str(target.path()), "*title*"]);
+    assert_eq!(code(&deployed), 1);
+    let error = format!("error: *title*: {x} is invalid: {}\n", reason(x));
+    assert!(stderr(&deployed).contains(&error), "{}", stderr(&deployed));
 }
 
 #[test]
@@ -2314,6 +2337,28 @@ fn repo_add_error_does_not_show_the_credentials_of_the_url() {
         "{}",
         stderr(&added)
     );
+}
+
+#[test]
+fn repo_add_ignores_the_git_repository_variables_of_the_caller() {
+    // git sets these for a hook: without the removal, cadep writes into the repository of the user
+    let env = Env::new();
+    let (_root, folder) = plain_folder("folder", FOLDER_FILES);
+    let caller = tempfile::tempdir().expect("caller dir");
+
+    let mut command = env.command(&["repo", "add", "src", path_str(&folder)]);
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_INDEX_FILE",
+    ] {
+        command.env(variable, caller.path().join(variable));
+    }
+    let added = command.output().expect("run cadep");
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    assert!(names(caller.path()).is_empty());
 }
 
 #[test]
@@ -3797,7 +3842,7 @@ fn update_of_a_folder_whose_snapshot_is_gone_and_changed_fails_for_the_record() 
     let updated = env.run(&["update", path_str(target.path())]);
     assert_eq!(code(&updated), 1);
     let error = format!(
-        "snapshot {lost} of {} is gone and the folder changed\n  run cadep update --force\n",
+        "snapshot {lost} of {} is gone and the folder changed\n  run cadep update <target> --force\n",
         target_key(&folder)
     );
     assert!(stderr(&updated).contains(&error), "{}", stderr(&updated));
@@ -3898,6 +3943,37 @@ fn deploy_force_of_a_folder_inside_a_coding_agent_folder_fails_and_writes_nothin
     }
     assert_eq!(names(&agent_folder), ["agents", "skills", "skills-src"]);
     assert_eq!(names(&agent_folder.join("skills")), ["bar"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn deploy_force_of_a_folder_inside_a_linked_coding_agent_folder_fails_and_writes_nothing() {
+    let env = Env::new();
+    let target = tempfile::tempdir().expect("target dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let folder = outside.path().join("skills-src");
+    write_files(&folder, FOLDER_FILES);
+    let agent_folder = target.path().join(".claude");
+    std::os::unix::fs::symlink(outside.path(), &agent_folder).expect("link coding agent folder");
+    env.run_ok(&["repo", "add", "src", path_str(&folder)]);
+    let config = env.config_json();
+
+    let deployed = env.run(&["deploy", "src", path_str(target.path()), "--force"]);
+    let error = format!(
+        "error: cannot deploy {} into {}: the source folder is inside the coding agent folder {}/.claude\n  \
+         use a source folder outside it\n",
+        target_key(&folder),
+        target_key(target.path()),
+        target_key(target.path())
+    );
+    assert_eq!(code(&deployed), 1);
+    assert!(
+        stderr(&deployed).ends_with(&format!("{error}{}", summary(0, 0, 1))),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_eq!(env.config_json(), config);
+    assert_eq!(names(outside.path()), ["skills-src"]);
 }
 
 // hidden paths: discovery ignores assets below a hidden directory
