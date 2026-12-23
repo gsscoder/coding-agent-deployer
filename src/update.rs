@@ -5,9 +5,11 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
 
+use crate::pattern::matches_asset;
 use crate::repo;
+use crate::report::Report;
 use crate::state::{self, Asset, Config, Record, Scan};
-use crate::target::{self, Report, TargetDir};
+use crate::target::{self, TargetDir};
 
 pub fn run(target: &Path, force: bool) -> Result<ExitCode> {
     let target = TargetDir::resolve(target)?;
@@ -336,8 +338,7 @@ fn apply(
 /// True when `pattern` matches an asset of `scan` tagged for a coding agent present in `target`
 fn selects(target: &TargetDir, scan: &Scan, pattern: &str) -> bool {
     scan.assets.iter().any(|asset| {
-        asset.tags.iter().any(|tag| target.has_coding_agent(tag))
-            && target::matches_asset(pattern, asset)
+        asset.tags.iter().any(|tag| target.has_coding_agent(tag)) && matches_asset(pattern, asset)
     })
 }
 
@@ -350,11 +351,7 @@ fn has_new_assets(
     patterns: Option<&[String]>,
 ) -> bool {
     let picked = |asset: &Asset| {
-        patterns.is_none_or(|patterns| {
-            patterns
-                .iter()
-                .any(|pattern| target::matches_asset(pattern, asset))
-        })
+        patterns.is_none_or(|patterns| patterns.iter().any(|pattern| matches_asset(pattern, asset)))
     };
     target.coding_agents.iter().any(|profile| {
         scan.assets.iter().any(|asset| {

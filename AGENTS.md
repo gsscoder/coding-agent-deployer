@@ -55,6 +55,7 @@ The development documents are in the `memory-bank/` — they primarily focus on 
 - Never suppress compiler warnings or use broad lint allowances; enforce idiomatic Rust with `clippy`, `rustfmt`, and strict compiler lints (`#![deny(warnings)]` where appropriate)
 
 ## Operational Rules
+- Ignore `.agent-files/` by default: do not read, search or edit its files without an explicit request
 - For complex requests, start by reading file `memory-bank/architecture.md` before analyzing any code
 - Read files in `memory-bank` only when required by the current task; scan filenames first and read file contents only if they are relevant to the task
 - If a code change makes a `memory-bank/` file outdated, you may update that file to match the code; keep its AI-oriented style

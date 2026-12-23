@@ -21,31 +21,41 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 | `src/agents.rs` | Coding agent profiles | `Profile`, static `PROFILES`; name pattern and `check_name`; `is_windows_reserved`; `Frontmatter` key scanner; Claude Code agent check |
 | `src/scan.rs` | Discovery | `scan(tree, read)`: skill roots, agent candidates (both ignored below a directory whose name starts with `.`; skill contents are not filtered), validation, tags, non-UTF-8 paths, duplicates, skill file path safety |
 | `src/repo.rs` | Commands | `repo add/list/show/set-ref/remove` (`repo list` ref column `-` for a folder source); `scan_for(url, commit)`: scan cache hit or rescan; pub `fetch_scan`: fetch and scan, also used by `deploy` and `update`; pub `print_row` and `print_change` (record change row, used by `deploy` and `update`); `added_message` (summary of `repo add` and `deploy`); terminal layout of rows (`Layout`, `change_layout`, `print_asset_row`, `widest`, `KIND_WIDTH`, `aligned`; also used by `deploy`, `update`, `list`): aligned and colored on a terminal, else tab-separated |
-| `src/target.rs` | Target core | `TargetDir`, `Report`, `FileState`; target resolution, home refusal, header and summary; location, change detection, conflicts (pub changed-file conflict message function), guarded write and delete; `matches_pattern`, `matches_asset(pattern, asset: &Asset)` (`[<kind>:][<folder>/...]<name>`; unknown kind matches nothing; name lowercased inside; folder part matches the end of the parent path of `asset.path`, full folder names; `**` = zero or more folders, trailing `**` = any depth; empty segment matches nothing); `source`, `subject`, `error_line` |
+| `src/target.rs` | Target core | `TargetDir`: target resolution, home refusal, header, `run`; record location, file check, conflicts (pub changed-file conflict message function), `materialize`, `dematerialize`; `source`, `subject`; private `profile`, `escaped` |
+| `src/pattern.rs` | Target core | `matches_pattern`, `matches_asset(pattern, asset: &Asset)` (`[<kind>:][<folder>/...]<name>`; unknown kind matches nothing; name lowercased inside; folder part matches the end of the parent path of `asset.path`, full folder names; `**` = zero or more folders, trailing `**` = any depth; empty segment matches nothing); private `matches_segments`, `glob` |
+| `src/report.rs` | Target core | `Report`: counters, row errors and warnings, `stopped`, `finish` (reload hints, summary, exit code); `error_line`; private `warning_line`, `count`, `paint`, colors |
+| `src/asset_files.rs` | Target core | `Blob`, `AssetFiles`, `FileState`, `read_asset`, change detection (`detect`), guarded write and delete (`write_asset`, `remove_path`); private path guards, `set_executable` |
 | `src/deploy.rs` | Commands | `deploy` (`--replace` takeover in `check_deploy`, source resolution, folder source refusals `check_folder_source` and `agent_folder_holding`, fetch of the source, implicit registration, pattern plan, `picks` upkeep, row per written record), `undeploy`, `list`; pure pattern classification function |
 | `src/set_asset.rs` | Commands | `set-asset`: script plan, interactive `dialoguer::MultiSelect` list, pure `interactive_plan` |
 | `src/update.rs` | Commands | `update`: `fetch_sources` (one `repo::fetch_scan` per alias with records in the target, alias rows, `repos[].commit`), per-record `plan` → `Step` (includes the file check at an unmoved commit), `apply` → `Applied`, new-asset hint (filtered by `picks`) |
 | `tests/common/mod.rs` | Test fixture | local git repo with given files; `Source::named` sets the repo dir name (derived alias); `Source::url()` = `file://` URL (git source), `Source::path()` = plain folder path (folder source); also mounted as `git::fixture` for unit tests |
 | `tests/cli.rs` | Integration tests | run the built binary against local git repos (`file://`) and plain folders (`plain_folder`, `folder_source`) |
 | `tests/smoke/mod.rs` | Smoke tests | child module of `tests/cli.rs` (`mod smoke;`, reuses its helpers); 6 `#[ignore]` tests: 3 need network (public repo `gsscoder/claude-coding-agents` at tags `v1.4.0`, `v1.5.8`; a missing repo), 3 need a pseudo-terminal (`portable-pty` dev dependency); helpers `blob`, `run_in_terminal` |
-- Split rule (`plan.md`): split a file only past about 600 lines; `target.rs` is past it (about 730 lines without tests)
-
 ## Dependencies
 Direction is one-way, top to bottom; no cycles:
 ```
 main
- ├─ repo ───────────────┬─ scan ─┬─ agents
- ├─ deploy ─┬─ repo     │        ├─ git (Tree)
- ├─ update ─┤           │        └─ state
- ├─ set_asset           ├─ git
- │          └─ target ──┼─ agents
- │                      └─ state
+ ├─ repo ─┬─ scan ─┬─ agents
+ │        │        ├─ git (Tree)
+ │        │        └─ state
+ │        ├─ git
+ │        └─ state
+ ├─ deploy, update, set_asset
+ │        ├─ target ─┬─ asset_files ─┬─ git
+ │        │          │               └─ state
+ │        │          ├─ report ─── agents
+ │        │          ├─ agents
+ │        │          └─ state
+ │        ├─ report
+ │        ├─ pattern ─── state
+ │        ├─ asset_files (`FileState`, `set_asset` only)
+ │        └─ repo (`deploy`, `update` only)
  └─ state (Kind), set_asset uses main::Switch
 ```
 - `deploy` and `update` get scans only through `repo::fetch_scan`; `repo::scan_for` has callers only in `repo`
 - `deploy` also calls `git::expand_shorthand`, `git::same_url`, `git::is_dir_source`, `git::is_inside` for source resolution and refusals (edge not drawn)
-- Edges not drawn: `main` → `deploy`, `set_asset`, `update`, `target::error_line`; `repo` → `agents`, `target::error_line`; `deploy` → `agents::matches_name_pattern`
-- `target` is the only module that writes or deletes files in a target
+- Edges not drawn: `main` → `report::error_line`; `repo` → `agents`, `report::error_line`; `deploy` → `agents::matches_name_pattern`
+- `asset_files` is the only module that writes or deletes files in a target
 - `git` uses `state::{short, target_key, redact, sample}` (edge not drawn); `git` and `state` know no command; `scan` is pure over `Tree` and a blob-read closure, so unit tests run it without git
 - `agents` holds all coding agent specifics; a new coding agent = a new `PROFILES` row and its agent check; the core does not change
 
@@ -86,7 +96,7 @@ main
 - `repo set-ref` on a folder source always fails, also for `HEAD`: `repo::set_ref` checks before the unchanged comparison, with `git::no_ref_error()`
 ### Target command (`deploy`, `undeploy`, `list`, `set-asset`, `update`)
 1. `TargetDir::resolve` (canonical dir, not home, present coding agents) or `TargetDir::absent` (`undeploy` of a deleted dir); failure here prints only `error:` (no header, no summary)
-2. `TargetDir::run(body)`: header → `body(&mut Report)` → an `Err` from `body` is printed and counted as one error → `Report::finish`: reload hints for coding agents with changed files, summary line, exit code
+2. `TargetDir::run(body)`: header → `body(&mut Report)` → an `Err` from `body` goes to `Report::stopped` (printed, counted as one error) → `Report::finish`: reload hints for coding agents with changed files, summary line, exit code
 3. Inside `body`: per record, problems go to `Report::error` / `Report::warning` and processing continues; the config is saved after each successful asset operation that changes it (not after an `update` repair)
 ### Deploy (`deploy.rs`)
 - Order: target resolution and header first; no coding agent folder stops before source resolution and any fetch
@@ -101,7 +111,7 @@ main
 - Replace: `materialize`, then `std::mem::replace` of the record at the same index (new alias, commit, `active`), save, one `Report::warning` per replaced record; the old alias keeps its other records; its `picks` entry goes when no record is left (`Config::save`)
 - `Target.picks` change (decided from the alias state in the target before the loop) is saved with the first written record; exception: a `deploy` without patterns that drops an entry of a registered source saves at once; `Config::save` removes entries left without records
 - `update::has_new_assets`: with a `picks` entry for the alias, only assets that match its patterns (`matches_asset`, kind prefix and folder part included); still compares against records of all aliases
-### Asset files (`target.rs`)
+### Asset files (`asset_files.rs`; `inspect`, `materialize`, `dematerialize` are `TargetDir` methods in `target.rs`)
 - `read_asset`: `ensure_cache` + `ensure_commit` (fetches a pinned commit absent from the cache) → `list_tree` → blobs → `AssetFiles::Agent(Blob)` | `AssetFiles::Skill(BTreeMap<relative path, Blob>)`
 - `inspect` → `detect`: byte compare per file; skill also walks the directory for extra files (`has_extra_file`); inactive record = no flags, no source access
 - `materialize`: needs the coding agent folder (`missing_folder_error` else) → `write_asset`
@@ -110,10 +120,10 @@ main
 ## Invariants and Where They Are Enforced
 | Invariant | Code |
 |---|---|
-| Every write or delete stays inside the canonical coding agent folder, never the folder itself | `target::check_inside`, called by `write_file`, `create_dir`; `target::check_entry_inside` (delete or rename over; a dangling link is checked by its parent), called by `remove_path`, `move_into_place` |
-| Coding agent folder is never created; subfolders are created on demand | `target::create_dir` (recurses only to existing dirs), `coding_agent_folder` |
-| Agent write: temp file `.<name>.md.cadep-tmp`, then rename | `target::write_asset` |
-| Skill write: full tree in `.<name>.cadep-tmp`; old entry renamed to `.<name>.cadep-old`, temp renamed in, old deleted (`target::move_into_place`, also for a directory at an agent path); leftovers of an interrupted run are removed first; a failed write removes the temp | `target::write_asset` |
+| Every write or delete stays inside the canonical coding agent folder, never the folder itself | `asset_files::check_inside`, called by `write_file`, `create_dir`; `asset_files::check_entry_inside` (delete or rename over; a dangling link is checked by its parent), called by `remove_path`, `move_into_place` |
+| Coding agent folder is never created; subfolders are created on demand | `asset_files::create_dir` (recurses only to existing dirs), `TargetDir::coding_agent_folder` |
+| Agent write: temp file `.<name>.md.cadep-tmp`, then rename | `asset_files::write_asset` |
+| Skill write: full tree in `.<name>.cadep-tmp`; old entry renamed to `.<name>.cadep-old`, temp renamed in, old deleted (`asset_files::move_into_place`, also for a directory at an agent path); leftovers of an interrupted run are removed first; a failed write removes the temp | `asset_files::write_asset` |
 | Changed files are not overwritten or deleted without `--force` | `TargetDir::check_unchanged` (error); `update::plan` at an unmoved commit (`Step::Diverged`, warning) |
 | Untracked-file conflict blocks unless `--force` | `TargetDir::check_untracked` (`symlink_metadata`, so a dangling link counts) |
 | `--force` never overrides path safety, home refusal, missing coding agent folder | those checks take no `force` argument |
@@ -121,7 +131,7 @@ main
 | Home is never a target | `TargetDir::resolve` |
 | Names are one safe path component | `agents::check_name` + `is_windows_reserved`; skill file components: `scan::is_safe_component`, case-only collisions in `scan::check_skill` |
 | Only blob modes `100644`, `100755` are listed; non-UTF-8 paths are reported, never read or written | `git::list_tree` (`Tree::non_utf8`) |
-| `100755` → `0o755` on Unix; default permissions elsewhere | `target::set_executable` |
+| `100755` → `0o755` on Unix; default permissions elsewhere | `asset_files::set_executable` |
 | No line-ending conversion | `git::read_blob` (`cat-file blob`, raw bytes); snapshot: `git::hash_file` (`--no-filters`) |
 | No git command runs in a target | `git` commands run only as `git -C <cache>`; `git::run_with` removes inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_INDEX_FILE` |
 | A source folder is never written; the snapshot writes only the cache | `git::snapshot`: read-only walk, `hash-object --stdin`, scratch index in the cache dir |
@@ -137,8 +147,8 @@ main
 - `Asset` (`state.rs`): (`kind`, `name`) in a source; `tags` = coding agent ids; `invalid` = reason
 - `Profile` (`agents.rs`): `id`, `folder`, `agent_dir: Option` (`None` = coding agent without agents; `check_agent` then fails with `no agents in <id>`), `skill_dir`, private `agent_check`, `reload_hint`
 - `TargetDir` (`target.rs`): `root` (canonical, or absolute when absent), `key` (stored path), `coding_agents` (present profiles)
-- `Report` (`target.rs`): counters `written`, `deleted`, `updated`, `skipped`, `errors`, `warnings`; set of coding agent ids with changed files
-- `FileState` (`target.rs`): `changed`, `missing`; `flags()` gives the list column text
+- `Report` (`report.rs`): counters `written`, `deleted`, `updated`, `skipped`, `errors`, `warnings`; set of coding agent ids with changed files
+- `FileState` (`asset_files.rs`): `changed`, `missing`; `flags()` gives the list column text
 - `update::Step` (plan of one record: `Skip`, `Move`, `Drop`, `Restore`, `Diverged`) and `update::Applied` (outcome: `Skipped`, `Repinned`, `Written`, `Removed`, `Restored`, `Diverged`) separate the decision from the file work
 - `set_asset::Action` = (record index, `Switch`); `interactive_plan(rows, checks)` is pure and unit-tested
 
@@ -151,7 +161,7 @@ main
 - Missing `git`: `git::run_with` maps `NotFound` to `git not found on PATH`
 
 ## Tests
-- Unit tests: `#[cfg(test)]` modules in `agents.rs`, `deploy.rs`, `git.rs`, `repo.rs`, `scan.rs`, `set_asset.rs`, `state.rs`, `target.rs`, `update.rs`
+- Unit tests: `#[cfg(test)]` modules in `agents.rs`, `asset_files.rs`, `deploy.rs`, `git.rs`, `pattern.rs`, `repo.rs`, `scan.rs`, `set_asset.rs`, `state.rs`, `update.rs`
 - Integration tests: `tests/cli.rs` runs `env!("CARGO_BIN_EXE_cadep")`; each test sets `CADEP_CONFIG_DIR`, `CADEP_CACHE_DIR`, `CADEP_HOME_DIR` to temp dirs; sources are local repos from `tests/common/mod.rs` (`Source::url()` = `file://` URL, a git source; `Source::path()` = plain path, a folder source) and plain folders (`plain_folder`); snapshot unit tests in `git.rs` (Unix-only: symlinks, exec bit, non-UTF-8 name)
 - Smoke tests: `tests/smoke/mod.rs`, ignored by `cargo test`; run with `cargo test --release --test cli -- --ignored` (network, pseudo-terminal); Claude Code loading the assets stays a manual check
 - Checks per change: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
@@ -162,9 +172,9 @@ Deliberate shortcuts; each has a `ponytail:` comment in code, except the folder 
 - `git::snapshot`: one `git hash-object` process per file; upgrade: `hash-object --stdin-paths`
 - `git::ensure_commit`: a missing pinned commit of a folder source costs a full snapshot, memoized per process; repeated runs without the commit snapshot again; the memo (`RESNAPSHOTS`) is a linear scan and does not see folder edits during a run
 - `git::snapshot`: a non-UTF-8 file name fails the whole snapshot (no skip); unreadable files fail it too
-- `target::read_asset`: one `ls-tree` per record; `update` reads an active record twice when its commit moved (old and new commit), and reads every active record with an unmoved commit for the file check (again when it writes the files); upgrade: one tree listing per alias commit
+- `asset_files::read_asset`: one `ls-tree` per record; `update` reads an active record twice when its commit moved (old and new commit), and reads every active record with an unmoved commit for the file check (again when it writes the files); upgrade: one tree listing per alias commit
 - `TargetDir::absent`: links and short names not resolved; upgrade: canonicalize the longest existing ancestor
 - `agents.rs` frontmatter scanner: not a YAML parser; upgrade: YAML crate if a coding agent rejects files that pass
 - `scan::check_skill`: only the first line of an inline description is measured; a block description passes unmeasured; upgrade: collect continuation and block text in the scanner
-- `target::glob`: backtracking, exponential in the count of `*`; upgrade: two-pointer wildcard match
+- `pattern::glob`: backtracking, exponential in the count of `*`; upgrade: two-pointer wildcard match
 - `state::lock`: one global lock, held also during fetches and the interactive `set-asset` list, so other runs wait; runs with different `CADEP_CONFIG_DIR` and the same `CADEP_CACHE_DIR` do not share it; upgrade: per-source locks

@@ -6,11 +6,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::agents::matches_name_pattern;
 use crate::git;
+use crate::pattern::matches_asset;
 use crate::repo::{self, Layout};
+use crate::report::Report;
 use crate::state::{
     self, Asset, Config, Record, RepoEntry, Target, printable, redact, sample, short,
 };
-use crate::target::{Report, TargetDir, matches_asset, subject};
+use crate::target::{TargetDir, subject};
 
 /// Hint of the registration errors of a new source
 fn repo_add_hint() -> String {

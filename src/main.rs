@@ -1,7 +1,10 @@
 mod agents;
+mod asset_files;
 mod deploy;
 mod git;
+mod pattern;
 mod repo;
+mod report;
 mod scan;
 mod set_asset;
 mod state;
@@ -14,6 +17,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use report::error_line;
 use state::Kind;
 
 /// Deploys coding agent assets (agents, skills) from git sources or local folders into target repositories
@@ -137,7 +141,7 @@ fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("{}", target::error_line(format!("{e:#}")));
+            eprintln!("{}", error_line(format!("{e:#}")));
             ExitCode::FAILURE
         }
     }

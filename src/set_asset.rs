@@ -7,8 +7,11 @@ use anyhow::Result;
 use dialoguer::console::Term;
 
 use crate::Switch;
+use crate::asset_files::FileState;
+use crate::pattern::matches_pattern;
+use crate::report::{Report, error_line};
 use crate::state::{self, Config, Kind, Record};
-use crate::target::{self, FileState, Report, TargetDir, matches_pattern};
+use crate::target::{self, TargetDir};
 
 /// Record index in the records of the target, and the state to set
 type Action = (usize, Switch);
@@ -23,7 +26,7 @@ pub fn run(
     if state.is_none() && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         eprintln!(
             "{}",
-            target::error_line(format!(
+            error_line(format!(
                 "interactive mode needs a terminal on stdin and stdout\n  script form: {}",
                 state::sample("cadep set-asset <kind> <target> <on|off> '<pattern>'...")
             ))
