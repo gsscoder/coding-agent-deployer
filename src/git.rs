@@ -450,6 +450,14 @@ mod tests {
         (dir, cache)
     }
 
+    fn utf8_path(dir: &TempDir) -> &str {
+        dir.path().to_str().expect("UTF-8 temp path")
+    }
+
+    fn inside(path: &str, folder: &str) -> bool {
+        is_inside(Path::new(path), Path::new(folder))
+    }
+
     #[test]
     fn fetch_list_and_read_match_the_source() {
         let source = Source::new();
@@ -583,7 +591,6 @@ mod tests {
 
     #[test]
     fn is_inside_matches_the_folder_and_its_descendants() {
-        let inside = |path: &str, folder: &str| is_inside(Path::new(path), Path::new(folder));
         assert!(inside("/proj", "/proj"));
         assert!(inside("/proj/x/y", "/proj"));
         assert!(inside("/proj", "/"));
@@ -604,7 +611,6 @@ mod tests {
         assert!(same_url(unc, r"\\SERVER\Share\Dir\"));
         assert!(!same_url(unc, r"\\server\share\dir2"));
         assert!(!same_url(unc, r"\\other\share\dir"));
-        let inside = |path: &str, folder: &str| is_inside(Path::new(path), Path::new(folder));
         assert!(inside(r"\\server\share\dir", unc));
         assert!(inside(r"\\SERVER\share\Dir\x\y", unc));
         assert!(!inside(r"\\server\share\dir2\x", unc));
@@ -619,7 +625,7 @@ mod tests {
     #[test]
     fn same_url_compares_folder_paths_without_trailing_separators() {
         let dir = TempDir::new().expect("create folder temp dir");
-        let folder = dir.path().to_str().expect("UTF-8 temp path");
+        let folder = utf8_path(&dir);
         assert!(same_url(folder, folder));
         assert!(same_url(folder, &format!("{folder}{MAIN_SEPARATOR}")));
         assert!(same_url(&format!("{folder}{MAIN_SEPARATOR}"), folder));
@@ -663,10 +669,7 @@ mod tests {
         assert_eq!(first.len(), 40);
         assert_eq!(snapshot(&cache, dir.path()).expect("again"), first);
         assert_eq!(snapshot(&other_cache, dir.path()).expect("other"), first);
-        assert_eq!(
-            fetch(&cache, dir.path().to_str().expect("UTF-8"), None).expect("fetch"),
-            first
-        );
+        assert_eq!(fetch(&cache, utf8_path(&dir), None).expect("fetch"), first);
         let parents = git(&cache, &["rev-list", "--parents", "-n", "1", &first]).expect("rev-list");
         assert_eq!(String::from_utf8_lossy(&parents).trim(), first);
 
@@ -833,7 +836,7 @@ mod tests {
     #[test]
     fn ensure_commit_walks_a_folder_once_per_run_after_a_lost_cache() {
         let dir = folder(&[("a.md", b"old")]);
-        let url = dir.path().to_str().expect("UTF-8 temp path");
+        let url = utf8_path(&dir);
         let (_first_dir, first_cache) = cache();
         let commit = fetch(&first_cache, url, None).expect("fetch folder");
         write_file(dir.path(), "a.md", b"new");
@@ -851,7 +854,7 @@ mod tests {
     #[test]
     fn ensure_commit_does_not_keep_a_failed_snapshot() {
         let dir = folder(&[("a.md", b"old")]);
-        let url = dir.path().to_str().expect("UTF-8 temp path");
+        let url = utf8_path(&dir);
         let (_first_dir, first_cache) = cache();
         let commit = fetch(&first_cache, url, None).expect("fetch folder");
         fs::remove_file(dir.path().join("a.md")).expect("remove file");

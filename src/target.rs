@@ -583,7 +583,11 @@ fn write_asset(folder: &Path, location: &Path, files: &AssetFiles) -> Result<()>
             // left over by an interrupted run
             remove_path(folder, &temp)?;
             for (relative, blob) in files {
-                write_file(folder, &join_relative(&temp, relative), blob)?;
+                if let Err(error) = write_file(folder, &join_relative(&temp, relative), blob) {
+                    // best effort: the write error is the one to report
+                    let _ = remove_path(folder, &temp);
+                    return Err(error);
+                }
             }
             remove_path(folder, location)?;
         }
@@ -698,6 +702,20 @@ mod tests {
         }
     }
 
+    /// Skill with `files` (path, bytes)
+    fn skill_files(files: &[(&str, &[u8])]) -> AssetFiles {
+        AssetFiles::Skill(
+            files
+                .iter()
+                .map(|(path, bytes)| ((*path).to_owned(), blob(bytes)))
+                .collect(),
+        )
+    }
+
+    fn assert_path_safety(error: anyhow::Error) {
+        assert!(error.to_string().contains("path safety"), "{error}");
+    }
+
     /// Temp target with a `.claude` folder; returns the dir guard and the canonical folder
     fn folder() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -791,6 +809,14 @@ mod tests {
             ("/*", &root, false),
             ("agents//x", &direct, false),
             ("implement//**", &direct, false),
+            ("implement/**/", &direct, false),
+            ("implement/**/x", &direct, true),
+            ("**", &nested, true),
+            ("**/**", &direct, true),
+            ("implement/**/**", &direct, true),
+            ("agents/implement/specialists/y/*", &nested, false),
+            ("root/agents/implement/*", &direct, false),
+            ("agents/implement/x/extra", &direct, false),
             ("agent:implement/*", &direct, true),
             ("skill:implement/*", &direct, false),
             ("skill:implement/*", &skill, true),
@@ -814,7 +840,7 @@ mod tests {
         assert!(check_inside(&folder, &folder.join("..").join("x.md")).is_err());
         let error = write_file(&folder, &root.join("x").join("y.md"), &blob(b"x"))
             .expect_err("write outside");
-        assert!(error.to_string().contains("path safety"), "{error}");
+        assert_path_safety(error);
         assert!(!dir.path().join("x").exists());
     }
 
@@ -827,12 +853,12 @@ mod tests {
         fs::create_dir(&outside_skill).expect("create outside skill");
         std::os::unix::fs::symlink(outside.path(), folder.join("skills")).expect("link skills");
         let location = folder.join("skills").join("s");
-        let files = AssetFiles::Skill(BTreeMap::from([("SKILL.md".to_owned(), blob(b"skill"))]));
+        let files = skill_files(&[("SKILL.md", b"skill")]);
 
         let error = write_asset(&folder, &location, &files).expect_err("write through the link");
-        assert!(error.to_string().contains("path safety"), "{error}");
+        assert_path_safety(error);
         let error = remove_path(&folder, &location).expect_err("delete through the link");
-        assert!(error.to_string().contains("path safety"), "{error}");
+        assert_path_safety(error);
         let count = |dir: &Path| fs::read_dir(dir).expect("read outside dir").count();
         assert_eq!(count(outside.path()), 1);
         assert_eq!(count(&outside_skill), 0);
@@ -860,7 +886,7 @@ mod tests {
         fs::create_dir_all(&stale_skill).expect("create stale skill temp");
         fs::write(stale_skill.join("stale.md"), b"stale").expect("write stale skill file");
         let location = skills.join("s");
-        let files = AssetFiles::Skill(BTreeMap::from([("SKILL.md".to_owned(), blob(b"skill"))]));
+        let files = skill_files(&[("SKILL.md", b"skill")]);
         write_asset(&folder, &location, &files).expect("write skill");
         assert!(!stale_skill.exists());
         assert_eq!(
@@ -870,13 +896,22 @@ mod tests {
     }
 
     #[test]
-    fn skill_write_replaces_the_tree_then_change_detection() {
+    fn failed_skill_write_removes_the_temp_folder() {
+        let (_dir, folder) = folder();
+        let skills = folder.join("skills");
+        let location = skills.join("s");
+        // "SKILL.md" is written as a file, so its child "SKILL.md/x.md" cannot create the parent dir
+        let files = skill_files(&[("SKILL.md", b"skill"), ("SKILL.md/x.md", b"x")]);
+        assert!(write_asset(&folder, &location, &files).is_err());
+        assert!(!skills.join(".s.cadep-tmp").exists());
+        assert!(!location.exists());
+    }
+
+    #[test]
+    fn skill_write_leaves_a_clean_tree_that_later_edits_make_changed_and_missing() {
         let (_dir, folder) = folder();
         let location = folder.join("skills").join("s");
-        let files = AssetFiles::Skill(BTreeMap::from([
-            ("SKILL.md".to_owned(), blob(b"skill")),
-            ("ref/notes.md".to_owned(), blob(b"notes")),
-        ]));
+        let files = skill_files(&[("SKILL.md", b"skill"), ("ref/notes.md", b"notes")]);
         fs::create_dir_all(&location).expect("create old skill");
         fs::write(location.join("old.md"), b"old").expect("write old file");
         write_asset(&folder, &location, &files).expect("write skill");

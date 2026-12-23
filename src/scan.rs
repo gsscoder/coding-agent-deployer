@@ -381,11 +381,15 @@ mod tests {
     }
 
     #[test]
-    fn skill_checks() {
+    fn invalid_skill_gives_the_reason() {
         let long = format!("---\nname: foo\ndescription: {}\n---\n", "d".repeat(1025));
         let mismatch = md("bar");
         let cases = [
             ("no frontmatter", "SKILL.md has no frontmatter"),
+            (
+                "---\nname: foo\ndescription: d\n",
+                "SKILL.md has no frontmatter",
+            ),
             ("---\nname: foo\n---\n", "no description"),
             (long.as_str(), "description is longer than 1024 characters"),
             (
@@ -406,7 +410,21 @@ mod tests {
     }
 
     #[test]
-    fn skill_file_path_safety() {
+    fn skill_with_crlf_and_quoted_name_is_valid() {
+        let skill_md = "---\r\nname: \"foo\"\r\ndescription: d\r\n---\r\nbody\r\n";
+        let assets = run(&[("skills/foo/SKILL.md", skill_md)]);
+        assert_eq!(assets, [asset(Kind::Skill, "foo", "skills/foo", None)]);
+    }
+
+    #[test]
+    fn skill_with_duplicate_name_keys_uses_the_first() {
+        let skill_md = "---\nname: foo\nname: bar\ndescription: d\n---\n";
+        let assets = run(&[("skills/foo/SKILL.md", skill_md)]);
+        assert_eq!(assets, [asset(Kind::Skill, "foo", "skills/foo", None)]);
+    }
+
+    #[test]
+    fn skill_with_an_unsafe_file_path_is_invalid() {
         let skill_md = md("foo");
         let cases = [
             ("a//b", false),
@@ -439,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_case_collision() {
+    fn skill_with_file_paths_that_differ_only_in_case_is_invalid() {
         let skill_md = md("foo");
         let assets = run(&[
             ("skills/foo/SKILL.md", &skill_md),

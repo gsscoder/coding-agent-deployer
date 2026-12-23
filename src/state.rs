@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn target_key_strips_verbatim_prefix() {
+    fn target_key_strips_verbatim_prefix_only() {
         let key = |path: &str| target_key(Path::new(path)).unwrap();
         assert_eq!(key(r"\\?\C:\MyRepos\project"), r"C:\MyRepos\project");
         assert_eq!(
@@ -362,6 +362,19 @@ mod tests {
             r"\\server\share\project"
         );
         assert_eq!(key("/home/user/project"), "/home/user/project");
+        // a plain drive path and a plain UNC path stay as they are
+        assert_eq!(key(r"C:\MyRepos\project"), r"C:\MyRepos\project");
+        assert_eq!(key(r"\\server\share\dir"), r"\\server\share\dir");
+    }
+
+    fn assert_not_utf8_rejected(path: &Path) {
+        let error = target_key(path).expect_err("non-UTF-8");
+        assert!(
+            error
+                .to_string()
+                .starts_with("target path is not valid UTF-8"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
@@ -369,13 +382,7 @@ mod tests {
     fn target_key_rejects_a_path_that_is_not_utf8() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
-        let error = target_key(Path::new(OsStr::from_bytes(b"/tmp/\xff"))).expect_err("non-UTF-8");
-        assert!(
-            error
-                .to_string()
-                .starts_with("target path is not valid UTF-8"),
-            "{error}"
-        );
+        assert_not_utf8_rejected(Path::new(OsStr::from_bytes(b"/tmp/\xff")));
     }
 
     #[cfg(windows)]
@@ -385,28 +392,6 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
         // an unpaired surrogate is valid in a Windows name and has no UTF-8 form
         let wide: Vec<u16> = r"C:\x".encode_utf16().chain([0xD800]).collect();
-        let error = target_key(Path::new(&OsString::from_wide(&wide))).expect_err("non-UTF-8");
-        assert!(
-            error
-                .to_string()
-                .starts_with("target path is not valid UTF-8"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn target_key_keeps_unc_path_without_verbatim_prefix() {
-        assert_eq!(
-            target_key(Path::new(r"\\server\share\dir")).unwrap(),
-            r"\\server\share\dir"
-        );
-    }
-
-    #[test]
-    fn target_key_keeps_drive_path_without_verbatim_prefix() {
-        assert_eq!(
-            target_key(Path::new(r"C:\MyRepos\project")).unwrap(),
-            r"C:\MyRepos\project"
-        );
+        assert_not_utf8_rejected(Path::new(&OsString::from_wide(&wide)));
     }
 }

@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frontmatter_absent() {
+    fn frontmatter_needs_a_closed_block_at_the_start() {
         for text in [
             "",
             "name: foo\n",
@@ -202,6 +202,13 @@ mod tests {
                 Some(("", true)),
             ),
             ("---\n---\nname: foo\n", "name", None),
+            // the first of two equal keys wins
+            (
+                "---\nname: foo\nname: bar\n---\n",
+                "name",
+                Some(("foo", true)),
+            ),
+            ("---\nname:\nname: bar\n---\n", "name", Some(("", false))),
         ];
         for (text, key, expected) in cases {
             let frontmatter = Frontmatter::parse(text).expect("frontmatter");
@@ -213,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn name_check() {
+    fn check_name_accepts_only_short_kebab_case_names() {
         let max = "a".repeat(64);
         let over = "a".repeat(65);
         let cases = [
@@ -235,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_agent_check() {
+    fn claude_code_agent_check_gives_the_name_or_the_reason() {
         let long = format!("---\nname: {}\ndescription: d\n---\n", "a".repeat(65));
         let cases = [
             (
@@ -285,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn coding_agent_without_agents() {
+    fn check_agent_fails_for_a_coding_agent_without_agents() {
         let profile = Profile {
             id: "no-agents",
             agent_dir: None,
