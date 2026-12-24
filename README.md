@@ -6,6 +6,8 @@
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories or local folders into your projects, and keeps track of them.
 Each asset costs context tokens when the coding agent loads it, also when you do not use it. With `cadep` you turn assets on and off per project, and you can always restore or update them from their source.
 
+![Terminal demo: cadep registers a source, deploys its assets, turns some off, updates them and lists them](docs/demo.gif)
+
 ## Requirements
 
 - `git` on your `PATH`; `cadep` uses it for all network access and authentication, and to store a copy of a local folder source
