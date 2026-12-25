@@ -53,7 +53,7 @@ cargo install --path .
 #    a local folder also works, see "Local folder sources")
 cadep repo add cc-agents owner/repo
 
-# 2. deploy all its assets into a project (the project must have a .claude folder)
+# 2. deploy all its assets into a project (the project must have a .claude or .grok folder)
 cadep deploy cc-agents .
 cadep list .
 
@@ -74,7 +74,7 @@ cadep update .
 cadep undeploy cc-agents .
 ```
 
-`cadep` never creates the `.claude` folder. Create it first. `cadep` creates `.claude/agents` and `.claude/skills` when it needs them.
+`cadep` never creates the `.claude` or `.grok` folder. Create it first. `cadep` creates the `agents` and `skills` folders in it when it needs them.
 After each change, reload or restart the coding agent. `cadep` prints a reminder.
 
 `deploy` accepts an alias, a URL, `owner/repo`, or a local path:
@@ -140,7 +140,7 @@ cadep undeploy cc-agents .
 - Changed file: you edited a deployed file. `--force` discards your changes
 - Untracked file: a file that `cadep` does not track is already at the location. `--force` overwrites it
 
-`--force` never overrides path safety checks, the refusal of your home directory, or a missing `.claude` folder.
+`--force` never overrides path safety checks, the refusal of your home directory, or a missing coding agent folder.
 `deploy --replace` takes over the assets with the same name that are deployed from another source: `cadep` writes the copy of the new source, moves the record to the new source, and prints a warning for each replaced asset. Without `--replace`, also with `--force`, the deploy stops with an error for that asset. When you edited the old copy, `--replace` also needs `--force`. Use patterns to replace only some assets: `cadep deploy <source> . 'name' --replace`.
 There is no `--dry-run`. You can always restore deployed files from their source.
 
@@ -253,17 +253,19 @@ cadep deploy my-assets .
 
 ## Supported coding agents
 
-Only Claude Code (`claude-code`) is supported now. A project uses Claude Code when it has a `.claude` folder.
-- Agents go to `.claude/agents/<name>.md`
-- Skills go to `.claude/skills/<name>/`
+`cadep` supports Claude Code (`claude-code`) and Grok Build (`grok-build`). A project uses Claude Code when it has a `.claude` folder, and Grok Build when it has a `.grok` folder. When it has both, `cadep` writes the assets to both.
+- Agents go to `.claude/agents/<name>.md` and `.grok/agents/<name>.md`
+- Skills go to `.claude/skills/<name>/` and `.grok/skills/<name>/`
 
-When a run changes files, `cadep` prints at the end:
+`cadep` copies the files without changes, also when their frontmatter has properties that only one coding agent knows.
+
+When a run changes files, `cadep` prints a reminder at the end, for example for Claude Code:
 
 ```
 Run /reload-plugins or restart Claude Code to load the changes
 ```
 
-Your home directory is never a valid target, because it holds your user-level `.claude` folder.
+Your home directory is never a valid target, because it holds your user-level `.claude` and `.grok` folders.
 
 ## How cadep finds assets in a source
 

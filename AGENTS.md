@@ -8,7 +8,7 @@ Flow: register a source (alias) → deploy its assets into a target → turn ass
 Rust 2024 (latest stable, pinned with `rust-version`), one executable, synchronous code only, no async runtime.
 Rust crates: `clap` (derive), `serde` + `serde_json`, `anyhow`, `dirs`, `dialoguer` (`MultiSelect` only); dev only: `tempfile`, `portable-pty`.
 Runtime dependency: `git` CLI on `PATH`; no HTTP, TLS, archive or YAML crates.
-Coding agents: Claude Code only (`claude-code`). Platforms: Windows and Linux.
+Coding agents: Claude Code (`claude-code`) and Grok Build (`grok-build`). Platforms: Windows and Linux.
 
 ## Layers
 - Config — central `cadep.json` at user level: sources (alias, URL, ref, commit) and targets with their records

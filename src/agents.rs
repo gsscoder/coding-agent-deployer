@@ -11,14 +11,24 @@ pub struct Profile {
     pub reload_hint: &'static str,
 }
 
-pub static PROFILES: &[Profile] = &[Profile {
-    id: "claude-code",
-    folder: ".claude",
-    agent_dir: Some("agents"),
-    skill_dir: "skills",
-    agent_check: check_claude_code_agent,
-    reload_hint: "Run /reload-plugins or restart Claude Code to load the changes",
-}];
+pub static PROFILES: &[Profile] = &[
+    Profile {
+        id: "claude-code",
+        folder: ".claude",
+        agent_dir: Some("agents"),
+        skill_dir: "skills",
+        agent_check: check_markdown_agent,
+        reload_hint: "Run /reload-plugins or restart Claude Code to load the changes",
+    },
+    Profile {
+        id: "grok-build",
+        folder: ".grok",
+        agent_dir: Some("agents"),
+        skill_dir: "skills",
+        agent_check: check_markdown_agent,
+        reload_hint: "Restart Grok Build to load the changes",
+    },
+];
 
 impl Profile {
     /// Returns the agent name, or the reason why this coding agent rejects the file
@@ -147,7 +157,8 @@ fn unquote(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-fn check_claude_code_agent(text: &str) -> Result<String, String> {
+/// Agent format that Claude Code and Grok Build share: frontmatter with `name` and `description`
+fn check_markdown_agent(text: &str) -> Result<String, String> {
     let frontmatter = Frontmatter::parse(text).ok_or("no frontmatter")?;
     let name = frontmatter.get("name").ok_or("no name")?.value;
     check_name(name)?;
@@ -286,7 +297,7 @@ mod tests {
             ),
         ];
         for (text, expected) in cases {
-            let actual = check_claude_code_agent(text);
+            let actual = check_markdown_agent(text);
             assert_eq!(
                 actual.as_deref().map_err(String::as_str),
                 expected.as_ref().copied().map_err(String::as_str),
