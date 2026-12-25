@@ -291,7 +291,7 @@ mod tests {
     fn asset(kind: Kind, name: &str, path: &str, invalid: Option<&str>) -> Asset {
         let tags = match invalid {
             Some(_) => Vec::new(),
-            None => vec!["claude-code".to_string()],
+            None => vec!["claude-code".to_string(), "grok-build".to_string()],
         };
         Asset {
             kind,
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_agent_tagged_claude_code() {
+    fn valid_agent_tagged_for_each_coding_agent() {
         let agent_md = md("foo");
         let assets = run(&[("x/agents/sub/file.md", &agent_md)]);
         assert_eq!(

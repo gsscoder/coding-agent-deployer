@@ -300,7 +300,7 @@ fn repo_add_then_list_shows_alias_and_counts() {
     let added = env.run(&["repo", "add", "src", &source.url()]);
     assert_eq!(code(&added), 0, "{}", stderr(&added));
     let summary = format!(
-        "added src at {}: skills=1 claude-code=1 invalid=1",
+        "added src at {}: skills=1 claude-code=1 grok-build=1 invalid=1",
         &commit[..7]
     );
     assert!(stderr(&added).contains(&summary), "{}", stderr(&added));
@@ -309,7 +309,7 @@ fn repo_add_then_list_shows_alias_and_counts() {
     let listed = env.run(&["repo", "list"]);
     assert_eq!(code(&listed), 0, "{}", stderr(&listed));
     let row = format!(
-        "src\t{}\tHEAD\t{}\tskills=1 claude-code=1\n",
+        "src\t{}\tHEAD\t{}\tskills=1 claude-code=1 grok-build=1\n",
         source.url(),
         &commit[..7]
     );
@@ -334,7 +334,7 @@ fn repo_add_then_list_shows_alias_and_counts() {
     let added = env.run(&["repo", "add", "skills", &skills_only.url()]);
     assert_eq!(code(&added), 0, "{}", stderr(&added));
     let summary = format!(
-        "added skills at {}: skills=2 claude-code=0 invalid=1",
+        "added skills at {}: skills=2 claude-code=0 grok-build=0 invalid=1",
         &skills_commit[..7]
     );
     assert!(stderr(&added).contains(&summary), "{}", stderr(&added));
@@ -342,7 +342,7 @@ fn repo_add_then_list_shows_alias_and_counts() {
     let listed = env.run(&["repo", "list"]);
     assert_eq!(code(&listed), 0, "{}", stderr(&listed));
     let skills_row = format!(
-        "skills\t{}\tHEAD\t{}\tskills=2 claude-code=0\n",
+        "skills\t{}\tHEAD\t{}\tskills=2 claude-code=0 grok-build=0\n",
         skills_only.url(),
         &skills_commit[..7]
     );
@@ -398,7 +398,7 @@ fn repo_show_lists_valid_and_invalid_assets() {
     assert_eq!(
         stdout(&shown),
         "agent\tbad\tinvalid\tagents/bad.md\tno frontmatter\n\
-         agent\tfoo\tclaude-code\tagents/foo.md\n\
+         agent\tfoo\tclaude-code,grok-build\tagents/foo.md\n\
          skill\tbar\t\tskills/bar\n"
     );
     assert_eq!(code(&env.run(&["repo", "show", "nope"])), 1);
@@ -578,6 +578,49 @@ fn deploy_source(env: &Env, alias: &str) -> (common::Source, String) {
     );
     env.run_ok(&["repo", "add", alias, &source.url()]);
     (source, commit)
+}
+
+#[test]
+fn deploy_writes_assets_for_each_coding_agent_folder_in_the_target() {
+    for (folders, coding_agents) in [
+        (&[".grok"][..], &["grok-build"][..]),
+        (&[".claude", ".grok"], &["claude-code", "grok-build"]),
+    ] {
+        let env = Env::new();
+        let (_source, _) = deploy_source(&env, "src");
+        let target = tempfile::tempdir().expect("target dir");
+        for folder in folders {
+            std::fs::create_dir(target.path().join(folder)).expect("create coding agent folder");
+        }
+
+        let deployed = env.run_ok(&["deploy", "src", path_str(target.path())]);
+        let rows: String = coding_agents
+            .iter()
+            .map(|id| format!("written\t{id}\tagent\tfoo\tsrc\nwritten\t{id}\tskill\tbar\tsrc\n"))
+            .collect();
+        assert_eq!(stdout(&deployed), rows);
+        assert!(
+            stderr(&deployed).contains("Restart Grok Build to load the changes\n"),
+            "{}",
+            stderr(&deployed)
+        );
+        assert_eq!(names(target.path()), folders);
+        for folder in folders {
+            let folder = target.path().join(folder);
+            assert_eq!(read(folder.join("agents").join("foo.md")), AGENT_FOO);
+            assert_eq!(
+                read(folder.join("skills").join("bar").join("SKILL.md")),
+                SKILL_BAR
+            );
+        }
+
+        env.run_ok(&["undeploy", "src", path_str(target.path())]);
+        for folder in folders {
+            let folder = target.path().join(folder);
+            assert!(!folder.join("agents").join("foo.md").exists());
+            assert!(!folder.join("skills").join("bar").exists());
+        }
+    }
 }
 
 #[test]
@@ -1991,7 +2034,7 @@ fn repo_add_with_a_branch_ref_stores_and_lists_it() {
     assert_eq!(
         stdout(&listed),
         format!(
-            "src\t{}\tstable\t{}\tskills=1 claude-code=1\n",
+            "src\t{}\tstable\t{}\tskills=1 claude-code=1 grok-build=1\n",
             source.url(),
             &branch_commit[..7]
         )
@@ -2302,7 +2345,12 @@ fn repo_show_and_deploy_escape_control_characters_of_the_source() {
     let (x, y) = (r"\u{1b}[2J\u{1b}]0;title\u{7}", r"a\u{d}b");
     let reason = |name: &str| format!("name `{name}` does not match ^[a-z0-9]+(-[a-z0-9]+)*$");
     let newline_row = cfg!(unix)
-        .then(|| format!("agent\tok\tclaude-code\t{}\n", r"agents/a\u{a}b.md"))
+        .then(|| {
+            format!(
+                "agent\tok\tclaude-code,grok-build\t{}\n",
+                r"agents/a\u{a}b.md"
+            )
+        })
         .unwrap_or_default();
     assert_eq!(
         stdout(&shown),
@@ -2679,7 +2727,7 @@ fn pick_source(env: &Env) -> (common::Source, String) {
 /// `added <alias> at <short>: ...` line of the assets of `commit_pick_assets`
 fn added_line(alias: &str, commit: &str) -> String {
     format!(
-        "added {alias} at {}: skills=2 claude-code=2 invalid=1\n",
+        "added {alias} at {}: skills=2 claude-code=2 grok-build=2 invalid=1\n",
         &commit[..7]
     )
 }
@@ -3443,7 +3491,7 @@ fn repo_add_of_a_folder_without_git_stores_the_canonical_path_and_lists_the_asse
     let commit = repo["commit"].as_str().expect("repo commit");
     assert_eq!(commit.len(), 40, "{commit}");
     let summary = format!(
-        "added src at {}: skills=1 claude-code=1 invalid=1",
+        "added src at {}: skills=1 claude-code=1 grok-build=1 invalid=1",
         &commit[..7]
     );
     assert!(stderr(&added).contains(&summary), "{}", stderr(&added));
@@ -3461,7 +3509,7 @@ fn repo_list_shows_a_dash_as_the_ref_of_a_folder_source() {
     assert_eq!(
         stdout(&listed),
         format!(
-            "src\t{}\t-\t{}\tskills=1 claude-code=1\n",
+            "src\t{}\t-\t{}\tskills=1 claude-code=1 grok-build=1\n",
             target_key(&folder),
             &commit[..7]
         )
@@ -3477,7 +3525,7 @@ fn repo_add_of_an_empty_folder_registers_it_without_assets() {
     let added = env.run(&["repo", "add", "src", path_str(&folder)]);
     assert_eq!(code(&added), 0, "{}", stderr(&added));
     assert!(
-        stderr(&added).contains(": skills=0 claude-code=0 invalid=0"),
+        stderr(&added).contains(": skills=0 claude-code=0 grok-build=0 invalid=0"),
         "{}",
         stderr(&added)
     );
@@ -3704,7 +3752,7 @@ fn deploy_of_an_unregistered_folder_registers_it_under_the_alias_of_the_folder_n
     assert_eq!(config["repos"][0]["url"], target_key(&folder));
     let commit = first_repo_commit(&env);
     let message = format!(
-        "added review-src at {}: skills=1 claude-code=1 invalid=1\n",
+        "added review-src at {}: skills=1 claude-code=1 grok-build=1 invalid=1\n",
         &commit[..7]
     );
     assert!(
@@ -3996,7 +4044,7 @@ fn assert_hidden_copy_is_ignored(alias: &str, location: &str) {
     let added = env.run(&["repo", "add", alias, location]);
     assert_eq!(code(&added), 0, "{}", stderr(&added));
     assert!(
-        stderr(&added).contains("skills=1 claude-code=0 invalid=0"),
+        stderr(&added).contains("skills=1 claude-code=0 grok-build=0 invalid=0"),
         "{}",
         stderr(&added)
     );
