@@ -262,3 +262,32 @@ fn asset_rows_have_colors_on_a_terminal() {
     let gold_name = "38;2;255;215;0m";
     assert!(output.contains(gold_name), "{output:?}");
 }
+
+#[test]
+#[ignore = "smoke: needs a pseudo-terminal"]
+fn update_on_a_terminal_accepts_a_mismatch_only_when_the_write_succeeds() {
+    let env = Env::new();
+    // `zed` saves the config after the failed write of `foo`
+    let source = skill_source(&env, "src", &[("foo", ""), ("zed", "")]);
+    let target = target_with(&[".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    commit_skills(&source, &[("foo", CLAUDE_FIELD), ("zed", "license: a\n")]);
+    let update = ["update", dir, "--allow-mismatch"];
+
+    let skill_dir = target.path().join(".grok").join("skills").join("foo");
+    let Some(blocked) = block_skill_write(&skill_dir) else {
+        eprintln!("skipped: this user ignores folder permissions");
+        return;
+    };
+    let (code, output) = run_in_terminal(&env, &update, None);
+    drop(blocked);
+    assert_eq!(code, 1, "{output:?}");
+    assert!(output.contains("cannot "), "{output:?}");
+    assert_eq!(first_records(&env)[0].get("mismatch"), None);
+
+    let (code, output) = run_in_terminal(&env, &update, None);
+    assert_eq!(code, 0, "{output:?}");
+    assert!(output.contains("does not accept all fields"), "{output:?}");
+    assert_eq!(first_records(&env)[0]["mismatch"], true);
+}

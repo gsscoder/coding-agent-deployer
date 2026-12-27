@@ -1,3 +1,6 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
 /// One supported coding agent; locations are relative to the target root
 pub struct Profile {
     pub id: &'static str,
@@ -7,9 +10,22 @@ pub struct Profile {
     pub agent_dir: Option<&'static str>,
     /// Skill directory inside `folder`
     pub skill_dir: &'static str,
+    /// `SKILL.md` frontmatter fields that this coding agent accepts in addition to
+    /// `SKILL_SPEC_FIELDS`
+    pub skill_fields: &'static [&'static str],
     agent_check: fn(&str) -> Result<String, String>,
     pub reload_hint: &'static str,
 }
+
+/// `SKILL.md` frontmatter fields of the Agent Skills specification; each coding agent accepts them
+pub const SKILL_SPEC_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "license",
+    "compatibility",
+    "metadata",
+    "allowed-tools",
+];
 
 pub static PROFILES: &[Profile] = &[
     Profile {
@@ -17,6 +33,22 @@ pub static PROFILES: &[Profile] = &[
         folder: ".claude",
         agent_dir: Some("agents"),
         skill_dir: "skills",
+        skill_fields: &[
+            "when_to_use",
+            "argument-hint",
+            "user-invocable",
+            "disable-model-invocation",
+            "paths",
+            "model",
+            "effort",
+            "arguments",
+            "disallowed-tools",
+            "context",
+            "agent",
+            "background",
+            "hooks",
+            "shell",
+        ],
         agent_check: check_markdown_agent,
         reload_hint: "Run /reload-plugins or restart Claude Code to load the changes",
     },
@@ -25,6 +57,17 @@ pub static PROFILES: &[Profile] = &[
         folder: ".grok",
         agent_dir: Some("agents"),
         skill_dir: "skills",
+        skill_fields: &[
+            "when_to_use",
+            "argument-hint",
+            "user-invocable",
+            "disable-model-invocation",
+            "paths",
+            "model",
+            "effort",
+            "when-to-use",
+            "origin",
+        ],
         agent_check: check_markdown_agent,
         reload_hint: "Restart Grok Build to load the changes",
     },
@@ -38,6 +81,50 @@ impl Profile {
             None => Err(format!("no agents in {}", self.id)),
         }
     }
+
+    pub fn accepts_skill_field(&self, field: &str) -> bool {
+        SKILL_SPEC_FIELDS.contains(&field) || self.skill_fields.contains(&field)
+    }
+
+    /// `fields`: `SKILL.md` frontmatter fields
+    pub fn accepts_skill(&self, fields: &[String]) -> bool {
+        fields.iter().all(|field| self.accepts_skill_field(field))
+    }
+}
+
+/// The fields that not all coding agents accept, grouped by the coding agents that accept them, e.g.
+/// `2 fields of claude-code (context, hooks), 1 unknown field (foo)`
+pub fn describe_fields(fields: &[String]) -> String {
+    // key: accepted or not, per profile; the reverse order puts the unknown fields last
+    let mut groups: BTreeMap<Reverse<Vec<bool>>, Vec<&str>> = BTreeMap::new();
+    for field in fields {
+        let accepted: Vec<bool> = PROFILES
+            .iter()
+            .map(|profile| profile.accepts_skill_field(field))
+            .collect();
+        if accepted.contains(&false) {
+            groups.entry(Reverse(accepted)).or_default().push(field);
+        }
+    }
+    let texts: Vec<String> = groups
+        .iter()
+        .map(|(Reverse(accepted), names)| {
+            let ids: Vec<&str> = PROFILES
+                .iter()
+                .zip(accepted)
+                .filter_map(|(profile, accepted)| accepted.then_some(profile.id))
+                .collect();
+            let count = names.len();
+            let noun = if count == 1 { "field" } else { "fields" };
+            let names = names.join(", ");
+            if ids.is_empty() {
+                format!("{count} unknown {noun} ({names})")
+            } else {
+                format!("{count} {noun} of {} ({names})", ids.join(" and "))
+            }
+        })
+        .collect();
+    texts.join(", ")
 }
 
 const NAME_PATTERN: &str = "^[a-z0-9]+(-[a-z0-9]+)*$";
@@ -103,7 +190,9 @@ impl<'a> Field<'a> {
 }
 
 /// Top-level keys of a frontmatter block
-// ponytail: not a YAML parser (spec ceiling); use a YAML crate if a coding agent rejects files that pass
+// ponytail: not a YAML parser (spec ceiling); keys with characters other than letters, digits, `_`,
+// `-` are not seen, so they do not count for the skill class; use a YAML crate if a coding agent
+// rejects files that pass
 pub struct Frontmatter<'a>(Vec<Field<'a>>);
 
 impl<'a> Frontmatter<'a> {
@@ -138,11 +227,18 @@ impl<'a> Frontmatter<'a> {
     pub fn get(&self, key: &str) -> Option<&Field<'a>> {
         self.0.iter().find(|field| field.key == key)
     }
+
+    /// Distinct keys
+    pub fn keys(&self) -> BTreeSet<&'a str> {
+        self.0.iter().map(|field| field.key).collect()
+    }
 }
 
-/// Splits a line matching `^[A-Za-z_][A-Za-z0-9_-]*:` into key and the text after `:`
+/// Splits a line matching `^[A-Za-z_][A-Za-z0-9_-]*[ \t]*:`, with the key also in quotes, into key
+/// and the text after `:`
 fn top_level_key(line: &str) -> Option<(&str, &str)> {
     let (key, rest) = line.split_once(':')?;
+    let key = unquote(key.trim_end());
     let mut chars = key.chars();
     let first = chars.next()?;
     let is_key = (first.is_ascii_alphabetic() || first == '_')
@@ -191,6 +287,22 @@ mod tests {
     fn frontmatter_fields() {
         let cases = [
             ("---\nname: foo\n---\n", "name", Some(("foo", true))),
+            // YAML accepts space before the colon and a quoted key
+            (
+                "---\ncontext : fork\n---\n",
+                "context",
+                Some(("fork", true)),
+            ),
+            (
+                "---\n\"context\": fork\n---\n",
+                "context",
+                Some(("fork", true)),
+            ),
+            (
+                "---\n'context' : fork\n---\n",
+                "context",
+                Some(("fork", true)),
+            ),
             // a byte order mark before the first line
             ("\u{feff}---\nname: foo\n---\n", "name", Some(("foo", true))),
             ("---\nname: \"foo\"\n---\n", "name", Some(("foo", true))),
@@ -318,5 +430,60 @@ mod tests {
             profile.check_agent(text),
             Err("no agents in no-agents".to_string())
         );
+    }
+
+    fn fields(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn frontmatter_keys_are_distinct_top_level_keys() {
+        let text = "---\nname: foo\nhooks:\n  context: x\nmetadata:\n  foo: x\nhooks: y\n---\n";
+        let frontmatter = Frontmatter::parse(text).expect("frontmatter");
+        let keys: Vec<&str> = frontmatter.keys().into_iter().collect();
+        assert_eq!(keys, ["hooks", "metadata", "name"]);
+    }
+
+    #[test]
+    fn accepts_skill_needs_all_fields_known_to_the_coding_agent() {
+        let cases: [(&[&str], &[&str]); 7] = [
+            (&[], &["claude-code", "grok-build"]),
+            (SKILL_SPEC_FIELDS, &["claude-code", "grok-build"]),
+            (&["when_to_use", "model"], &["claude-code", "grok-build"]),
+            (&["model", "context"], &["claude-code"]),
+            (&["when-to-use"], &["grok-build"]),
+            (&["context", "when-to-use"], &[]),
+            (&["model", "foo"], &[]),
+        ];
+        for (names, expected) in cases {
+            let accepting: Vec<&str> = PROFILES
+                .iter()
+                .filter(|profile| profile.accepts_skill(&fields(names)))
+                .map(|profile| profile.id)
+                .collect();
+            assert_eq!(accepting, expected, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn describe_fields_groups_by_accepting_coding_agents() {
+        let cases: [(&[&str], &str); 5] = [
+            // fields that all coding agents accept are left out
+            (&["model", "name"], ""),
+            (&["context", "model"], "1 field of claude-code (context)"),
+            (
+                &["context", "foo", "hooks"],
+                "2 fields of claude-code (context, hooks), 1 unknown field (foo)",
+            ),
+            (&["bar", "foo"], "2 unknown fields (bar, foo)"),
+            (
+                &["foo", "when-to-use", "context"],
+                "1 field of claude-code (context), 1 field of grok-build (when-to-use), \
+                 1 unknown field (foo)",
+            ),
+        ];
+        for (names, expected) in cases {
+            assert_eq!(describe_fields(&fields(names)), expected, "{names:?}");
+        }
     }
 }

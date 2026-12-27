@@ -156,8 +156,8 @@ fn aligned(rows: &[[&str; 5]], color: bool) -> Vec<String> {
         .collect()
 }
 
-/// Row per asset: kind, name, tags, path; tags are empty for a skill, which does not depend on a
-/// coding agent; invalid asset: kind, name, `invalid`, path, reason
+/// Row per asset: kind, name, class of a skill or tags of an agent, path; invalid asset: kind, name,
+/// `invalid`, path, reason
 pub fn show(alias: &str) -> Result<ExitCode> {
     let config = Config::load(&state::config_path()?)?;
     let repo = &config.repos[alias_index(&config, alias)?];
@@ -166,15 +166,15 @@ pub fn show(alias: &str) -> Result<ExitCode> {
         .assets
         .iter()
         .map(|asset| {
-            let tags = match (&asset.invalid, asset.kind) {
+            let support = match (&asset.invalid, asset.kind) {
                 (Some(_), _) => Cow::Borrowed("invalid"),
                 (None, Kind::Agent) => Cow::Owned(asset.tags.join(",")),
-                (None, Kind::Skill) => Cow::Borrowed(""),
+                (None, Kind::Skill) => Cow::Borrowed(scan::skill_class(asset)),
             };
             let mut row = vec![
                 Cow::Owned(asset.kind.to_string()),
                 printable(&asset.name),
-                tags,
+                support,
                 printable(&asset.path),
             ];
             row.extend(asset.invalid.as_deref().map(printable));
@@ -413,8 +413,8 @@ fn deployed_in<'a>(config: &'a Config, alias: &str) -> Vec<&'a str> {
 }
 
 /// Valid skills, then valid agents per coding agent id; space-joined, e.g. `skills=40 claude-code=3`.
-/// Skills do not depend on a coding agent: the scan tags each valid skill with every id, so the
-/// tags cannot count them
+/// The tags cannot count the skills: a `shared` skill has more than one, a `mixed` or `unknown` skill
+/// has none
 fn valid_counts(assets: &[Asset]) -> String {
     let skills = assets
         .iter()

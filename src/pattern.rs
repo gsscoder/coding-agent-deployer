@@ -93,6 +93,7 @@ mod tests {
             name: name.to_owned(),
             path: path.to_owned(),
             tags: Vec::new(),
+            fields: Vec::new(),
             invalid: None,
         }
     }

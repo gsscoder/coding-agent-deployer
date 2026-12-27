@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
+use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand};
 
 use report::error_line;
@@ -43,6 +44,14 @@ enum Command {
         target: PathBuf,
         #[arg(value_parser = parse_pattern)]
         patterns: Vec<String>,
+        /// Deploy to this coding agent only, also a skill with fields that it does not accept (can
+        /// occur more than once)
+        #[arg(
+            long = "agent",
+            value_name = "ID",
+            value_parser = PossibleValuesParser::new(agents::PROFILES.iter().map(|profile| profile.id))
+        )]
+        agents: Vec<String>,
         /// Override changed-file and untracked-file conflicts
         #[arg(long)]
         force: bool,
@@ -77,6 +86,9 @@ enum Command {
         /// Override changed-file and untracked-file conflicts
         #[arg(long)]
         force: bool,
+        /// Accept new skill versions with fields that their coding agent does not accept
+        #[arg(long)]
+        allow_mismatch: bool,
     },
 }
 
@@ -164,9 +176,17 @@ fn run(command: Command) -> Result<ExitCode> {
             source,
             target,
             patterns,
+            agents,
             force,
             replace,
-        } => deploy::deploy(&source, &target, &patterns, force, replace),
+        } => {
+            let options = deploy::Options {
+                agents,
+                force,
+                replace,
+            };
+            deploy::deploy(&source, &target, &patterns, &options)
+        }
         Command::Undeploy {
             alias,
             target,
@@ -180,6 +200,10 @@ fn run(command: Command) -> Result<ExitCode> {
             patterns,
             force,
         } => set_asset::run(kind, &target, state, &patterns, force),
-        Command::Update { target, force } => update::run(&target, force),
+        Command::Update {
+            target,
+            force,
+            allow_mismatch,
+        } => update::run(&target, force, allow_mismatch),
     }
 }
