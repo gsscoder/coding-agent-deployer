@@ -53,7 +53,8 @@ cargo install --path .
 #    a local folder also works, see "Local folder sources")
 cadep repo add cc-agents owner/repo
 
-# 2. deploy all its assets into a project (the project must have a .claude or .grok folder)
+# 2. deploy all its assets into a project (the project must have a .claude or .grok folder;
+#    when it has both, add --agent claude-code or --agent grok-build, see "Skill classes")
 cadep deploy cc-agents .
 cadep list .
 
@@ -125,23 +126,23 @@ cadep undeploy cc-agents .
 |---|---|
 | `cadep repo add <alias> <url> [--ref <ref>]` | Register a source, fetch it, and scan it. `<url>` is a URL, `owner/repo`, or a local folder. Without `--ref`, `cadep` uses the remote HEAD. A local folder has no ref: `--ref` is an error. A URL that is already registered is an error |
 | `cadep repo list` | List the registered sources: alias, URL or folder path, ref (`-` for a local folder), commit, skill count and agent count per coding agent |
-| `cadep repo show <alias>` | List the assets of a source; invalid assets show the reason |
+| `cadep repo show <alias>` | List the assets of a source: kind, name, class of a skill (see "Skill classes") or coding agents of an agent file, path. Invalid assets show `invalid` and the reason |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Use it to pin a tag or a commit SHA. Projects do not change until you run `update`. Not for a local folder |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache. Refused while a project still has its assets |
-| `cadep deploy <source> <target> [[<kind>:][<folder>/...]<name>...] [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets that match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. A folder part limits a pattern to source folders (see "Folder patterns"). `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias. Skipped assets and errors get no row |
+| `cadep deploy <source> <target> [[<kind>:][<folder>/...]<name>...] [--agent <id>]... [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets that match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. A folder part limits a pattern to source folders (see "Folder patterns"). `--agent` selects the coding agent (`claude-code` or `grok-build`) and can occur more than once (see "Skill classes"). `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias. Skipped assets and errors get no row |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing`, or `unknown` when `cadep` cannot check the files (with a warning) |
 | `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
 | `cadep set-asset <kind> <target> <on\|off> <pattern>... [--force]` | Turn on or off the assets of one kind whose names match the patterns |
-| `cadep update <target> [--force]` | Fetch each source that has tracked assets in the target, once per run, and move those assets to the fetched commit. Prints one row per source (the alias with the old and new short commit, or `up to date`), then one row per changed asset (`written`, `repinned`, `removed`, `restored`, or `overwritten`). `update` also checks the files of each asset that is on and whose commit did not move: it writes missing files again (`restored`). When you changed files, also when others are missing, it prints a warning and skips the asset; the exit code stays 0. With `--force`, it writes the asset again (`overwritten`). Assets that are off, or whose coding agent folder is deleted, are not checked. When the commit of an asset that is on moved, or the asset is gone, and you changed its files, it is an error (exit code 1) unless you use `--force`. When the fetch of a source fails, each of its assets is an error and the other sources continue. Assets that are gone from the source, or invalid in it, are removed, with a warning. New assets in the source are reported, not added. When your first `deploy` of the source into the project used patterns, only new assets that match the patterns of your deploys are reported (see "Patterns") |
+| `cadep update <target> [--force] [--allow-mismatch]` | Fetch each source that has tracked assets in the target, once per run, and move those assets to the fetched commit. Prints one row per source (the alias with the old and new short commit, or `up to date`), then one row per changed asset (`written`, `repinned`, `removed`, `restored`, or `overwritten`). `update` also checks the files of each asset that is on and whose commit did not move: it writes missing files again (`restored`). When you changed files, also when others are missing, it prints a warning and skips the asset; the exit code stays 0. With `--force`, it writes the asset again (`overwritten`). Assets that are off, or whose coding agent folder is deleted, are not checked. When the commit of an asset that is on moved and its coding agent folder is deleted, `update` prints a warning, does not change that asset, and continues with the others. When the commit of an asset that is on moved, or the asset is gone, and you changed its files, it is an error (exit code 1) unless you use `--force`. When the new version of a skill has fields that its coding agent does not accept, it is an error unless you use `--allow-mismatch` (see "Skill classes"). When the fetch of a source fails, each of its assets is an error and the other sources continue. Assets that are gone from the source, or invalid in it, are removed, with a warning. New assets in the source are reported, not added. When your first `deploy` of the source into the project used patterns, only new assets that match the patterns of your deploys are reported (see "Patterns") |
 
 `--force` overrides only two conflicts:
 
 - Changed file: you edited a deployed file. `--force` discards your changes
 - Untracked file: a file that `cadep` does not track is already at the location. `--force` overwrites it
 
-`--force` never overrides path safety checks, the refusal of your home directory, or a missing coding agent folder.
-`deploy --replace` takes over the assets with the same name that are deployed from another source: `cadep` writes the copy of the new source, moves the record to the new source, and prints a warning for each replaced asset. Without `--replace`, also with `--force`, the deploy stops with an error for that asset. When you edited the old copy, `--replace` also needs `--force`. Use patterns to replace only some assets: `cadep deploy <source> . 'name' --replace`.
+`--force` never overrides path safety checks, the refusal of your home directory, or a missing coding agent folder. It also never accepts a skill with fields that the coding agent does not accept: use `deploy --agent` or `update --allow-mismatch` (see "Skill classes").
+`deploy --replace` takes over the assets with the same kind and name that are deployed from another source, in all coding agent folders: `cadep` writes the copy of the new source, removes the old copies from the other folders, and prints a warning for each replaced asset. When a new copy cannot be written, the old copies in the other folders stay. For an old copy in a folder that is no longer in the project, only its record is removed. Without `--replace`, also with `--force`, the deploy stops with an error for that asset. When you edited an old copy, `--replace` also needs `--force`. Use patterns to replace only some assets: `cadep deploy <source> . 'name' --replace`.
 There is no `--dry-run`. You can always restore deployed files from their source.
 
 ## Patterns
@@ -253,11 +254,11 @@ cadep deploy my-assets .
 
 ## Supported coding agents
 
-`cadep` supports Claude Code (`claude-code`) and Grok Build (`grok-build`). A project uses Claude Code when it has a `.claude` folder, and Grok Build when it has a `.grok` folder. When it has both, `cadep` writes the assets to both.
+`cadep` supports Claude Code (`claude-code`) and Grok Build (`grok-build`). A project uses Claude Code when it has a `.claude` folder, and Grok Build when it has a `.grok` folder. When it has both, the class of each skill selects the folder, or you select it with `--agent` (see "Skill classes").
 - Agents go to `.claude/agents/<name>.md` and `.grok/agents/<name>.md`
 - Skills go to `.claude/skills/<name>/` and `.grok/skills/<name>/`
 
-`cadep` copies the files without changes, also when their frontmatter has properties that only one coding agent knows.
+`cadep` copies the files without changes, also when their frontmatter has fields that only one coding agent accepts.
 
 When a run changes files, `cadep` prints a reminder at the end, for example for Claude Code:
 
@@ -266,6 +267,39 @@ Run /reload-plugins or restart Claude Code to load the changes
 ```
 
 Your home directory is never a valid target, because it holds your user-level `.claude` and `.grok` folders.
+
+## Skill classes
+
+A coding agent can ignore a field in the `SKILL.md` frontmatter that it does not know. The skill then loads, but loses behavior. For this reason, `cadep` gives each valid skill a class from its frontmatter fields:
+
+| Class | Condition | Example |
+|---|---|---|
+| `claude-code` | Only Claude Code accepts all fields | `context`, `hooks` |
+| `grok-build` | Only Grok Build accepts all fields | `when-to-use`, `origin` |
+| `shared` | Both accept all fields | Only `name` and `description` |
+| `mixed` | All fields are known, but no coding agent accepts all of them | `context` and `when-to-use` |
+| `unknown` | No coding agent accepts at least one of the fields | `foo` |
+
+"Accepts" means that the coding agent recognizes the field: Grok Build reads `model` and `effort`, but does not apply them.
+`cadep` reads only top-level fields with a name of letters, digits, `_`, and `-`.
+
+`deploy` without `--agent` writes a new asset only when one coding agent folder is clear:
+
+- A skill goes to the one folder in the project whose coding agent accepts all its fields
+- When the project has both folders, you must select the coding agent for `shared` skills and for agent files
+- When no coding agent in the project accepts all fields of a skill, you must also select it. This is always the case for `mixed` and `unknown` skills
+- When you must select for at least one asset, `deploy` lists these assets and stops with exit code 1. It writes nothing, also not the other assets
+- An asset that you already deployed from the same source keeps its folders and is skipped. When none of these folders is in the project anymore, the rules above apply again
+- When `update` reports new assets and the suggested `deploy` needs your selection, the command includes `--agent <id>`. Replace `<id>` with the coding agent
+
+`deploy --agent <id>` writes all selected assets for that coding agent. It also accepts skills with fields that the coding agent does not accept, and prints a warning for each. The folder of the coding agent must exist. It applies to all selected assets, not only to the ones that `deploy` listed. Use patterns to limit the assets, or repeat `--agent` to write to both folders:
+
+```
+cadep deploy <source> . --agent claude-code
+cadep deploy <source> . 'skill:review-*' --agent claude-code --agent grok-build
+```
+
+`update` stops for a skill when its new version has fields that its coding agent does not accept, also when the skill is off. The skill stays at its old commit, and the other assets continue. When the folder of that coding agent is not in the project, `update` skips the skill with a warning instead. `update --allow-mismatch` accepts these skills, with a warning. `cadep` remembers an accepted skill and does not ask again, until a later version has only accepted fields.
 
 ## How cadep finds assets in a source
 

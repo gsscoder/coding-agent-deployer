@@ -22,7 +22,7 @@ Coding agents: Claude Code (`claude-code`) and Grok Build (`grok-build`). Platfo
 `cadep` runs as one synchronous process; `git` does all network access and authentication:
 - Register — `repo add` creates the source cache, fetches and scans; on failure the config does not change
 - Fetch — `update` and `deploy` fetch their sources and move `repos[].commit`; a failed fetch is an error, with no fallback to the old commit; records already deployed move only with `update`
-- Deploy — writes the assets tagged for each coding agent present in the target, at the fetched commit; one record per asset
+- Deploy — writes each asset at the fetched commit into the one present coding agent folder that accepts it (skills: frontmatter fields; agents: agent check); no match or more than one stops before any write; `--agent` selects the folders and accepts a mismatch; one record per asset and coding agent
 - Toggle — `set-asset` turns records on (write files) or off (delete files); script mode with patterns or interactive multi-select
 - Conflicts — changed files and untracked files block an operation unless `--force`; path safety, home refusal and a missing coding agent folder are never overridden
 - State — metadata is central, never in the target; `cadep` never changes git state of a target; JSON writes are temp file + rename; config saved after each asset operation
@@ -55,12 +55,12 @@ The development documents are in the `memory-bank/` — they primarily focus on 
 - Never suppress compiler warnings or use broad lint allowances; enforce idiomatic Rust with `clippy`, `rustfmt`, and strict compiler lints (`#![deny(warnings)]` where appropriate)
 
 ## Operational Rules
-- Ignore `.agent-files/` by default: do not read, search or edit its files without an explicit request
+- NEVER touch files in `.agent-files/`: do not read, search or edit them
 - For complex requests, start by reading file `memory-bank/architecture.md` before analyzing any code
 - Read files in `memory-bank` only when required by the current task; scan filenames first and read file contents only if they are relevant to the task
 - If a code change makes a `memory-bank/` file outdated, you may update that file to match the code; keep its AI-oriented style
+- If a code change makes `Project Brief`, `Core Technologies`, `Layers` or `Architecture` in this file outdated, you may update those sections to match the code; NEVER change any other part of this file
 - Review/audit/report requests end at the report; fixing findings needs its own separate request — authorization never carries across turns
-- NEVER update this file
 - NEVER commit changes to Git history without explicit authorization; do not suggest committing changes
 - NEVER mention commit state (whether changes are committed, uncommitted, or pushed) unless I ask
 

@@ -63,6 +63,16 @@ pub struct Record {
     pub path: String,
     pub commit: String,
     pub active: bool,
+    /// The user accepted that the coding agent does not accept all fields of the skill
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mismatch: bool,
+}
+
+impl Record {
+    /// True when this is a record of the asset with this kind and name, for any source
+    pub fn is_asset(&self, kind: Kind, name: &str) -> bool {
+        self.kind == kind && self.name == name
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -79,8 +89,28 @@ pub struct Asset {
     pub path: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Distinct `SKILL.md` frontmatter fields outside the specification; empty for an agent and an
+    /// invalid asset. No serde default: a scan cache without them is stale
+    pub fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid: Option<String>,
+}
+
+impl Asset {
+    /// The asset can be written for this coding agent, also when the skill is a mismatch
+    pub fn deployable_to(&self, id: &str) -> bool {
+        self.invalid.is_none() && (self.kind == Kind::Skill || self.accepted_by(id))
+    }
+
+    /// A valid skill with fields that this coding agent does not accept
+    pub fn mismatches(&self, id: &str) -> bool {
+        self.invalid.is_none() && self.kind == Kind::Skill && !self.accepted_by(id)
+    }
+
+    /// A valid asset that this coding agent accepts as it is
+    pub fn accepted_by(&self, id: &str) -> bool {
+        self.tags.iter().any(|tag| tag == id)
+    }
 }
 
 impl Default for Config {
@@ -307,6 +337,7 @@ mod tests {
             path: format!("agents/{name}.md"),
             commit: "3f2a9c1".to_string(),
             active: true,
+            mismatch: false,
         }
     }
 
@@ -444,5 +475,70 @@ mod tests {
         // an unpaired surrogate is valid in a Windows name and has no UTF-8 form
         let wide: Vec<u16> = r"C:\x".encode_utf16().chain([0xD800]).collect();
         assert_not_utf8_rejected(Path::new(&OsString::from_wide(&wide)));
+    }
+
+    #[test]
+    fn scan_cache_without_asset_fields_is_stale() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("source.scan.json");
+        let load = |extra: &str| {
+            let text = format!(
+                r#"{{ "commit": "3f2a9c1", "cadep_version": "1.0.0", "assets": [
+                    {{ "kind": "skill", "name": "foo", "path": "skills/foo"{extra} }}
+                ] }}"#
+            );
+            fs::write(&path, text).expect("write scan cache");
+            load_scan(&path).expect("load scan cache")
+        };
+        assert_eq!(load(""), None);
+        assert!(load(r#", "fields": []"#).is_some());
+    }
+
+    #[test]
+    fn record_mismatch_is_stored_only_when_true() {
+        let mut record = record("foo");
+        let json = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(json.get("mismatch"), None);
+        assert_eq!(
+            serde_json::from_value::<Record>(json).expect("parse"),
+            record
+        );
+
+        record.mismatch = true;
+        let json = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(json["mismatch"], true);
+        assert_eq!(
+            serde_json::from_value::<Record>(json).expect("parse"),
+            record
+        );
+    }
+
+    #[test]
+    fn deployable_to_and_mismatches_by_kind_and_tags() {
+        // (kind, tags, invalid, deployable to grok-build, mismatches grok-build)
+        let cases: [(Kind, &[&str], bool, bool, bool); 7] = [
+            (Kind::Skill, &["grok-build"], false, true, false),
+            (Kind::Skill, &["claude-code"], false, true, true),
+            (Kind::Skill, &[], false, true, true),
+            (Kind::Skill, &[], true, false, false),
+            (Kind::Agent, &["grok-build"], false, true, false),
+            (Kind::Agent, &["claude-code"], false, false, false),
+            (Kind::Agent, &[], true, false, false),
+        ];
+        for (kind, tags, invalid, deployable, mismatch) in cases {
+            let asset = Asset {
+                kind,
+                name: "foo".to_string(),
+                path: "foo".to_string(),
+                tags: tags.iter().map(|tag| tag.to_string()).collect(),
+                fields: Vec::new(),
+                invalid: invalid.then(|| "reason".to_string()),
+            };
+            let actual = (
+                asset.deployable_to("grok-build"),
+                asset.mismatches("grok-build"),
+            );
+            assert_eq!(actual, (deployable, mismatch), "{asset:?}");
+        }
     }
 }

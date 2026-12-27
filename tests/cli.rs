@@ -114,11 +114,18 @@ fn target_key(dir: &Path) -> String {
     key.strip_prefix(r"\\?\").unwrap_or(key).to_owned()
 }
 
+/// Target dir with these empty coding agent folders
+fn target_with(folders: &[&str]) -> TempDir {
+    let target = tempfile::tempdir().expect("target dir");
+    for folder in folders {
+        std::fs::create_dir(target.path().join(folder)).expect("create coding agent folder");
+    }
+    target
+}
+
 /// Target dir with an empty `.claude` folder
 fn claude_target() -> TempDir {
-    let target = tempfile::tempdir().expect("target dir");
-    std::fs::create_dir(target.path().join(".claude")).expect("create .claude");
-    target
+    target_with(&[".claude"])
 }
 
 /// Path of agent `name` in the `.claude` folder of `target`
@@ -399,7 +406,7 @@ fn repo_show_lists_valid_and_invalid_assets() {
         stdout(&shown),
         "agent\tbad\tinvalid\tagents/bad.md\tno frontmatter\n\
          agent\tfoo\tclaude-code,grok-build\tagents/foo.md\n\
-         skill\tbar\t\tskills/bar\n"
+         skill\tbar\tshared\tskills/bar\n"
     );
     assert_eq!(code(&env.run(&["repo", "show", "nope"])), 1);
 }
@@ -582,18 +589,20 @@ fn deploy_source(env: &Env, alias: &str) -> (common::Source, String) {
 
 #[test]
 fn deploy_writes_assets_for_each_coding_agent_folder_in_the_target() {
-    for (folders, coding_agents) in [
-        (&[".grok"][..], &["grok-build"][..]),
-        (&[".claude", ".grok"], &["claude-code", "grok-build"]),
+    for (folders, coding_agents, flags) in [
+        (&[".grok"][..], &["grok-build"][..], &[][..]),
+        // the assets match both folders, so the user must choose
+        (
+            &[".claude", ".grok"],
+            &["claude-code", "grok-build"],
+            &["--agent", "claude-code", "--agent", "grok-build"],
+        ),
     ] {
         let env = Env::new();
         let (_source, _) = deploy_source(&env, "src");
-        let target = tempfile::tempdir().expect("target dir");
-        for folder in folders {
-            std::fs::create_dir(target.path().join(folder)).expect("create coding agent folder");
-        }
+        let target = target_with(folders);
 
-        let deployed = env.run_ok(&["deploy", "src", path_str(target.path())]);
+        let deployed = env.run_ok(&[&["deploy", "src", path_str(target.path())], flags].concat());
         let rows: String = coding_agents
             .iter()
             .map(|id| format!("written\t{id}\tagent\tfoo\tsrc\nwritten\t{id}\tskill\tbar\tsrc\n"))
@@ -1356,7 +1365,7 @@ fn update_of_changed_records_needs_force() {
 }
 
 #[test]
-fn update_that_writes_without_coding_agent_folder_changes_nothing() {
+fn update_skips_the_records_of_an_absent_coding_agent_folder_with_a_warning() {
     let env = Env::new();
     let (source, target) = deployed_target(&env);
     let dir = path_str(target.path());
@@ -1366,12 +1375,17 @@ fn update_that_writes_without_coding_agent_folder_changes_nothing() {
     let config = env.config_json();
 
     let updated = env.run(&["update", dir]);
-    assert_eq!(code(&updated), 1);
-    let error = format!("error: {}\n", no_folder_reason(target.path()));
-    assert!(stderr(&updated).contains(&error), "{}", stderr(&updated));
-    // the fetch moved the commit of the source before the stop; the records keep theirs
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    let err = stderr(&updated);
+    for subject in ["agent foo", "skill bar"] {
+        let warning = format!(
+            "warning: claude-code {subject}: the claude-code folder is absent; \
+             the record is not updated\n"
+        );
+        assert!(err.contains(&warning), "{err}");
+    }
+    assert!(err.contains("2 skipped, errors: 0, warnings: 2"), "{err}");
     assert_eq!(env.config_json()["repos"][0]["commit"], new.as_str());
-    assert_ne!(config["repos"][0]["commit"], new.as_str());
     assert_eq!(env.config_json()["targets"], config["targets"]);
     assert!(!claude.exists());
 }
@@ -2109,17 +2123,22 @@ fn deploy_skips_inactive_and_older_commit_records() {
     assert_eq!(read(notes), SKILL_BAR_NOTES);
 }
 
+/// Path of the only scan cache file of `env`
+fn scan_cache_file(env: &Env) -> PathBuf {
+    std::fs::read_dir(env.cache.path().join("repos"))
+        .expect("cache dir")
+        .map(|entry| entry.expect("cache entry").path())
+        .find(|path| path_str(path).ends_with(".scan.json"))
+        .expect("scan cache file")
+}
+
 #[test]
 fn repo_show_rescans_a_scan_cache_of_another_cadep_version() {
     let env = Env::new();
     let (source, _) = source_with_assets();
     env.run_ok(&["repo", "add", "src", &source.url()]);
     let rows = stdout(&env.run(&["repo", "show", "src"]));
-    let scan_path = std::fs::read_dir(env.cache.path().join("repos"))
-        .expect("cache dir")
-        .map(|entry| entry.expect("cache entry").path())
-        .find(|path| path_str(path).ends_with(".scan.json"))
-        .expect("scan cache file");
+    let scan_path = scan_cache_file(&env);
     let read_scan =
         || -> serde_json::Value { serde_json::from_slice(&read(&scan_path)).expect("scan json") };
     let mut scan = read_scan();
@@ -2201,7 +2220,17 @@ fn set_asset_and_update_that_stop_after_the_header_end_with_the_summary_line() {
     let missing = no_folder_reason(target.path());
 
     assert_stopped(&set_asset(&env, &target, "agent", &["on", "foo"]), &missing);
-    assert_stopped(&env.run(&["update", path_str(target.path())]), &missing);
+
+    // `update` skips the records of an absent folder, so a config of another version stops it
+    std::fs::write(env.config.path().join("cadep.json"), r#"{"version": 99}"#)
+        .expect("write config");
+    let updated = env.run(&["update", path_str(target.path())]);
+    assert_eq!(code(&updated), 1);
+    let tail = format!(
+        "unsupported config version 99 (expected 1)\n{}",
+        summary(0, 0, 1)
+    );
+    assert!(stderr(&updated).ends_with(&tail), "{}", stderr(&updated));
 }
 
 // robustness: paths, links, pipes, escapes and credentials
@@ -3557,7 +3586,7 @@ fn repo_add_of_a_git_repo_path_reads_the_working_tree_and_ignores_git() {
     assert_eq!(code(&shown), 0, "{}", stderr(&shown));
     assert_eq!(
         stdout(&shown),
-        "skill\tfresh\t\tskills/fresh\nskill\told\t\tskills/old\n"
+        "skill\tfresh\tshared\tskills/fresh\nskill\told\tshared\tskills/old\n"
     );
 }
 
@@ -3708,7 +3737,7 @@ fn folder_source_skips_ignored_directories_at_any_depth() {
     );
     env.run_ok(&["repo", "add", "src", path_str(&folder)]);
     let shown = env.run(&["repo", "show", "src"]);
-    assert_eq!(stdout(&shown), "skill\tbar\t\tskills/bar\n");
+    assert_eq!(stdout(&shown), "skill\tbar\tshared\tskills/bar\n");
 
     let target = claude_target();
     let deployed = env.run(&["deploy", "src", path_str(target.path())]);
@@ -4517,4 +4546,941 @@ fn deploy_of_a_folder_with_trailing_separators_is_refused_as_an_overlap() {
     // no fetch: neither a config nor a cache
     assert_eq!(env.config_json(), serde_json::Value::Null);
     assert!(names(env.cache.path()).is_empty());
+}
+
+// skill classes, `deploy --agent`, `update --allow-mismatch`: a skill with frontmatter fields that a
+// coding agent does not accept is a mismatch for that agent, and only the user can accept it
+
+const CLAUDE_FIELD: &str = "context: fork\n";
+const GROK_FIELD: &str = "when-to-use: always\n";
+const UNKNOWN_FIELD: &str = "color: red\n";
+
+const AGENT_SCOPE: &str = "--agent applies to all selected assets; use patterns to limit them\n";
+
+const CHOOSE_AGENT_HINT: &str = "hint: nothing was written; add --agent <id> to select the coding agent\n  \
+     --agent applies to all selected assets; use patterns to limit them\n";
+
+/// `SKILL.md` of a valid skill `name`; `fields`: extra frontmatter lines
+fn skill_md(name: &str, fields: &str) -> Vec<u8> {
+    format!("---\nname: {name}\ndescription: does {name}\n{fields}---\n").into_bytes()
+}
+
+/// Commits each skill (name, extra frontmatter lines) at `skills/<name>`; returns the commit
+fn commit_skills(source: &common::Source, skills: &[(&str, &str)]) -> String {
+    let files: Vec<(String, Vec<u8>)> = skills
+        .iter()
+        .map(|(name, fields)| (format!("skills/{name}/SKILL.md"), skill_md(name, fields)))
+        .collect();
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    source.commit(&files, &[])
+}
+
+/// Source with the skills of `commit_skills`, registered as `alias`
+fn skill_source(env: &Env, alias: &str, skills: &[(&str, &str)]) -> common::Source {
+    let source = common::Source::new();
+    commit_skills(&source, skills);
+    env.run_ok(&["repo", "add", alias, &source.url()]);
+    source
+}
+
+/// Path of `SKILL.md` of skill `name` in coding agent folder `folder` of `target`
+fn skill_file(target: &TempDir, folder: &str, name: &str) -> PathBuf {
+    let skills = target.path().join(folder).join("skills");
+    skills.join(name).join("SKILL.md")
+}
+
+/// Asserts that the coding agent folders of `target` are empty
+fn assert_no_assets(target: &TempDir) {
+    for folder in names(target.path()) {
+        assert!(names(&target.path().join(&folder)).is_empty(), "{folder}");
+    }
+}
+
+/// Warning of a written `grok-build` skill with fields that Grok Build does not accept
+fn grok_mismatch_warning(name: &str, fields: &str) -> String {
+    format!("warning: grok-build skill {name}: grok-build does not accept all fields: {fields}\n")
+}
+
+/// Error of `update` for a `grok-build` skill with a mismatch that the user did not accept
+fn grok_mismatch_error(name: &str, fields: &str) -> String {
+    format!(
+        "error: grok-build skill {name}: new mismatch: {fields}\n  --allow-mismatch accepts it\n"
+    )
+}
+
+#[test]
+fn repo_show_shows_the_class_of_each_skill() {
+    // the class tells the user which coding agent a skill is for before a deploy
+    let env = Env::new();
+    let mixed = format!("{CLAUDE_FIELD}{GROK_FIELD}");
+    let unknown = format!("{CLAUDE_FIELD}{UNKNOWN_FIELD}");
+    let _source = skill_source(
+        &env,
+        "src",
+        &[
+            ("a", CLAUDE_FIELD),
+            ("b", GROK_FIELD),
+            ("c", "license: MIT\nmodel: x\n"),
+            ("d", &mixed),
+            ("e", &unknown),
+        ],
+    );
+
+    assert_eq!(
+        stdout(&env.run_ok(&["repo", "show", "src"])),
+        "skill\ta\tclaude-code\tskills/a\n\
+         skill\tb\tgrok-build\tskills/b\n\
+         skill\tc\tshared\tskills/c\n\
+         skill\td\tmixed\tskills/d\n\
+         skill\te\tunknown\tskills/e\n"
+    );
+}
+
+#[test]
+fn repo_show_rescans_a_scan_cache_without_skill_fields() {
+    // a cache of a build without skill classes tags each skill for all coding agents
+    let env = Env::new();
+    let _source = skill_source(&env, "src", &[("foo", CLAUDE_FIELD)]);
+    let scan_path = scan_cache_file(&env);
+    let current = read(&scan_path);
+    let mut scan: serde_json::Value = serde_json::from_slice(&current).expect("scan json");
+    let asset = scan["assets"][0].as_object_mut().expect("asset");
+    asset.remove("fields").expect("fields of the asset");
+    asset["tags"] = serde_json::json!(["claude-code", "grok-build"]);
+    std::fs::write(&scan_path, serde_json::to_vec(&scan).expect("scan json")).expect("write scan");
+
+    let shown = env.run_ok(&["repo", "show", "src"]);
+    assert_eq!(stdout(&shown), "skill\tfoo\tclaude-code\tskills/foo\n");
+    assert_eq!(read(&scan_path), current);
+}
+
+#[test]
+fn deploy_of_an_asset_that_matches_two_folders_without_agent_changes_nothing() {
+    // cadep must not guess the folder, for a skill or for an agent file
+    for (path, kind) in [("skills/foo/SKILL.md", "skill"), ("agents/foo.md", "agent")] {
+        let env = Env::new();
+        let source = common::Source::new();
+        source.commit(&[(path, &asset_md("foo"))], &[]);
+        let target = target_with(&[".claude", ".grok"]);
+        let dir = path_str(target.path());
+        let assert_undecided = |deployed: &Output| {
+            assert_eq!(code(deployed), 1, "{}", stderr(deployed));
+            let tail = format!(
+                "error: {kind} foo: matches claude-code, grok-build\n{CHOOSE_AGENT_HINT}{}",
+                summary(0, 0, 1)
+            );
+            assert!(stderr(deployed).ends_with(&tail), "{}", stderr(deployed));
+            assert_eq!(stdout(deployed), "");
+            assert_no_assets(&target);
+        };
+
+        // a new source is not registered
+        assert_undecided(&env.run(&["deploy", &source.url(), dir]));
+        assert_eq!(env.config_json(), serde_json::Value::Null);
+
+        env.run_ok(&["repo", "add", "src", &source.url()]);
+        let config = env.config_json();
+        assert_undecided(&env.run(&["deploy", "src", dir]));
+        assert_eq!(env.config_json(), config);
+    }
+}
+
+#[test]
+fn deploy_without_agent_writes_a_skill_to_the_only_folder_that_accepts_its_fields() {
+    let env = Env::new();
+    let _source = skill_source(
+        &env,
+        "src",
+        &[("for-claude", CLAUDE_FIELD), ("for-grok", GROK_FIELD)],
+    );
+    let target = target_with(&[".claude", ".grok"]);
+
+    let deployed = env.run_ok(&["deploy", "src", path_str(target.path())]);
+    assert_eq!(
+        stdout(&deployed),
+        "written\tclaude-code\tskill\tfor-claude\tsrc\nwritten\tgrok-build\tskill\tfor-grok\tsrc\n"
+    );
+    // no warning: each skill matches its folder
+    assert!(
+        stderr(&deployed).ends_with(&summary(2, 0, 0)),
+        "{}",
+        stderr(&deployed)
+    );
+    for (folder, skill) in [(".claude", "for-claude"), (".grok", "for-grok")] {
+        assert_eq!(names(&target.path().join(folder).join("skills")), [skill]);
+    }
+    for record in first_records(&env) {
+        assert_eq!(record.get("mismatch"), None);
+    }
+}
+
+#[test]
+fn deploy_of_a_mismatched_skill_needs_agent_also_with_force() {
+    // the skill would load but silently lose behavior; --force is for file conflicts only
+    let mixed = format!("{CLAUDE_FIELD}{GROK_FIELD}");
+    let mixed_text = "1 field of claude-code (context), 1 field of grok-build (when-to-use)";
+    let claude_text = "1 field of claude-code (context)";
+    let unknown_text = "1 unknown field (color)";
+    for (folders, fields, class, text) in [
+        (&[".grok"][..], CLAUDE_FIELD, "claude-code", claude_text),
+        (&[".claude", ".grok"], &mixed, "mixed", mixed_text),
+        (&[".grok"], UNKNOWN_FIELD, "unknown", unknown_text),
+    ] {
+        let env = Env::new();
+        let _source = skill_source(&env, "src", &[("foo", fields)]);
+        let target = target_with(folders);
+        let dir = path_str(target.path());
+        let config = env.config_json();
+        for force in [&[][..], &["--force"]] {
+            let deployed = env.run(&[&["deploy", "src", dir], force].concat());
+            assert_eq!(code(&deployed), 1, "{class} {force:?}");
+            let tail = format!(
+                "error: skill foo: {class}: {text}\n{CHOOSE_AGENT_HINT}{}",
+                summary(0, 0, 1)
+            );
+            assert!(stderr(&deployed).ends_with(&tail), "{}", stderr(&deployed));
+            assert_no_assets(&target);
+            assert_eq!(env.config_json(), config);
+        }
+
+        let deployed = env.run_ok(&["deploy", "src", dir, "--agent", "grok-build"]);
+        assert_eq!(stdout(&deployed), "written\tgrok-build\tskill\tfoo\tsrc\n");
+        let done = "\ndone: 1 written, 0 deleted, 0 updated, 0 skipped, errors: 0, warnings: 1\n";
+        assert!(
+            stderr(&deployed).contains(&grok_mismatch_warning("foo", text))
+                && stderr(&deployed).ends_with(done),
+            "{}",
+            stderr(&deployed)
+        );
+        // the file is a copy without changes
+        assert_eq!(
+            read(skill_file(&target, ".grok", "foo")),
+            skill_md("foo", fields)
+        );
+        assert!(!skill_file(&target, ".claude", "foo").exists());
+        let records = first_records(&env);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["coding_agent"], "grok-build");
+        assert_eq!(records[0]["mismatch"], true);
+
+        // the skip of a deployed asset does not warn again
+        let again = env.run_ok(&["deploy", "src", dir, "--agent", "grok-build"]);
+        assert!(
+            stderr(&again).ends_with(&summary(0, 1, 0)),
+            "{}",
+            stderr(&again)
+        );
+    }
+}
+
+#[test]
+fn deploy_that_stops_on_an_ambiguous_asset_writes_no_clear_asset_and_keeps_the_picks() {
+    let env = Env::new();
+    let _source = skill_source(
+        &env,
+        "src",
+        &[
+            ("clear", CLAUDE_FIELD),
+            ("nowhere", UNKNOWN_FIELD),
+            ("shared", ""),
+        ],
+    );
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    let config = env.config_json();
+    // each undecided asset has its error, before one hint
+    let undecided = format!(
+        "error: skill nowhere: unknown: 1 unknown field (color)\n\
+         error: skill shared: matches claude-code, grok-build\n{CHOOSE_AGENT_HINT}{}",
+        summary(0, 0, 2)
+    );
+
+    let deployed = env.run(&["deploy", "src", dir]);
+    assert_eq!(code(&deployed), 1);
+    assert!(
+        stderr(&deployed).ends_with(&undecided),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_no_assets(&target);
+    assert_eq!(env.config_json(), config);
+
+    // a pattern that leaves out the undecided assets
+    env.run_ok(&["deploy", "src", dir, "cl*"]);
+    assert!(skill_file(&target, ".claude", "clear").is_file());
+    let config = env.config_json();
+    assert_eq!(
+        config["targets"][0]["picks"],
+        serde_json::json!({ "src": ["cl*"] })
+    );
+
+    // a written run would drop the picks (no patterns) or add a pattern to them
+    for patterns in [&[][..], &["clear", "shared"]] {
+        let deployed = env.run(&[&["deploy", "src", dir], patterns].concat());
+        assert_eq!(code(&deployed), 1, "{patterns:?}");
+        assert_eq!(env.config_json(), config, "{patterns:?}");
+    }
+    assert!(!target.path().join(".grok").join("skills").exists());
+}
+
+#[test]
+fn deploy_with_agent_of_an_absent_folder_fails_before_any_fetch() {
+    let env = Env::new();
+    let target = claude_target();
+    let dir = path_str(target.path());
+    let missing_url = format!("{}-gone", common::Source::new().url());
+
+    // the present folder does not hide the absent one
+    for agents in [
+        &["--agent", "grok-build"][..],
+        &["--agent", "claude-code", "--agent", "grok-build"],
+    ] {
+        let deployed = env.run(&[&["deploy", &missing_url, dir], agents].concat());
+        let reason = format!("no .grok folder in {}", target_key(target.path()));
+        assert_stopped(&deployed, &reason);
+    }
+    // a source access creates the cache
+    assert!(names(env.cache.path()).is_empty());
+    // premise: a fetch of this source fails with another error
+    let fetched = env.run(&["deploy", &missing_url, dir, "--agent", "claude-code"]);
+    assert_eq!(code(&fetched), 1);
+    assert!(
+        stderr(&fetched).contains("error: git fetch"),
+        "{}",
+        stderr(&fetched)
+    );
+    assert_eq!(env.config_json(), serde_json::Value::Null);
+}
+
+#[test]
+fn deploy_with_an_unknown_agent_id_is_a_usage_error() {
+    let env = Env::new();
+    let _source = deploy_source(&env, "src");
+    let target = claude_target();
+    let config = env.config_json();
+
+    let deployed = env.run(&["deploy", "src", path_str(target.path()), "--agent", "nope"]);
+    assert_eq!(code(&deployed), 2);
+    // the message lists the valid ids
+    assert!(
+        stderr(&deployed).contains("claude-code, grok-build"),
+        "{}",
+        stderr(&deployed)
+    );
+    assert_no_assets(&target);
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn second_deploy_without_agent_keeps_the_folders_of_the_records() {
+    // without this rule each second deploy would stop on the assets that are already deployed
+    let env = Env::new();
+    let _source = skill_source(&env, "src", &[("mismatch", CLAUDE_FIELD), ("shared", "")]);
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir, "--agent", "grok-build"]);
+    let config = env.config_json();
+
+    let again = env.run_ok(&["deploy", "src", dir]);
+    assert_eq!(stdout(&again), "");
+    assert!(
+        stderr(&again).ends_with(&summary(0, 2, 0)),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(env.config_json(), config);
+    assert!(names(&target.path().join(".claude")).is_empty());
+}
+
+#[test]
+fn deploy_with_replace_takes_over_a_mismatched_skill_only_with_agent() {
+    // a record of another alias does not select the folder, and --replace accepts no mismatch
+    let env = Env::new();
+    let _first = skill_source(&env, "src", &[("foo", "")]);
+    let _second = skill_source(&env, "other", &[("foo", UNKNOWN_FIELD)]);
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir, "--agent", "grok-build"]);
+    let config = env.config_json();
+    let skill = skill_file(&target, ".grok", "foo");
+
+    let undecided = env.run(&["deploy", "other", dir, "--replace"]);
+    assert_eq!(code(&undecided), 1);
+    assert!(
+        stderr(&undecided).contains("error: skill foo: unknown: 1 unknown field (color)\n"),
+        "{}",
+        stderr(&undecided)
+    );
+    assert_eq!(env.config_json(), config);
+    assert_eq!(read(&skill), skill_md("foo", ""));
+
+    let replaced = env.run_ok(&["deploy", "other", dir, "--replace", "--agent", "grok-build"]);
+    assert!(
+        stderr(&replaced).contains("warning: grok-build skill foo: replaced the copy from src")
+            && stderr(&replaced).contains(&grok_mismatch_warning("foo", "1 unknown field (color)")),
+        "{}",
+        stderr(&replaced)
+    );
+    assert_eq!(read(&skill), skill_md("foo", UNKNOWN_FIELD));
+    assert_eq!(record_keys(&env), ["skill foo other"]);
+    assert_eq!(first_records(&env)[0]["mismatch"], true);
+}
+
+#[test]
+fn update_asks_once_for_a_new_mismatch_until_the_skill_matches_again() {
+    // an inactive record is blocked too, because `set-asset on` does not ask later
+    let claude_and_unknown = format!("{CLAUDE_FIELD}{UNKNOWN_FIELD}");
+    let context = "1 field of claude-code (context)";
+    for active in [true, false] {
+        let env = Env::new();
+        let source = skill_source(&env, "src", &[("foo", "")]);
+        let target = target_with(&[".grok"]);
+        let dir = path_str(target.path());
+        env.run_ok(&["deploy", "src", dir]);
+        if !active {
+            let off = set_asset(&env, &target, "skill", &["off", "foo"]);
+            assert_eq!(code(&off), 0, "{}", stderr(&off));
+        }
+        let skill = skill_file(&target, ".grok", "foo");
+        let assert_file = |fields: &str| {
+            if active {
+                assert_eq!(read(&skill), skill_md("foo", fields));
+            } else {
+                assert!(!skill.exists());
+            }
+        };
+        let assert_blocked = |flags: &[&str]| {
+            let before = env.config_json()["targets"].clone();
+            let updated = env.run(&[&["update", dir], flags].concat());
+            assert_eq!(code(&updated), 1, "active: {active}, {flags:?}");
+            assert!(
+                stderr(&updated).contains(&grok_mismatch_error("foo", context))
+                    && stderr(&updated).ends_with(&summary(0, 0, 1)),
+                "{}",
+                stderr(&updated)
+            );
+            // the record keeps its old commit
+            assert_eq!(env.config_json()["targets"], before);
+        };
+        let assert_moved = |commit: &str, mismatch: bool| {
+            let record = &first_records(&env)[0];
+            assert_eq!(record["commit"], commit);
+            assert_eq!(record["active"], active);
+            let expected = mismatch.then_some(serde_json::Value::Bool(true));
+            assert_eq!(record.get("mismatch"), expected.as_ref());
+        };
+
+        let commit = commit_skills(&source, &[("foo", CLAUDE_FIELD)]);
+        assert_blocked(&[]);
+        // blocked again at the same commit; --force never accepts a mismatch
+        assert_blocked(&["--force"]);
+        assert_file("");
+
+        let accepted = env.run_ok(&["update", dir, "--allow-mismatch"]);
+        assert!(
+            stderr(&accepted).contains(&grok_mismatch_warning("foo", context)),
+            "{}",
+            stderr(&accepted)
+        );
+        assert_moved(&commit, true);
+        assert_file(CLAUDE_FIELD);
+
+        // accepted for later commits, also with other fields
+        let commit = commit_skills(&source, &[("foo", &claude_and_unknown)]);
+        let updated = env.run_ok(&["update", dir]);
+        assert!(
+            stderr(&updated).ends_with("warnings: 0\n"),
+            "{}",
+            stderr(&updated)
+        );
+        assert_moved(&commit, true);
+        assert_file(&claude_and_unknown);
+
+        let commit = commit_skills(&source, &[("foo", GROK_FIELD)]);
+        env.run_ok(&["update", dir]);
+        assert_moved(&commit, false);
+        assert_file(GROK_FIELD);
+
+        commit_skills(&source, &[("foo", CLAUDE_FIELD)]);
+        assert_blocked(&[]);
+        assert_file(GROK_FIELD);
+    }
+}
+
+#[test]
+fn update_with_a_blocked_mismatch_still_moves_the_other_records() {
+    let env = Env::new();
+    let source = skill_source(&env, "src", &[("blocked", ""), ("moved", "")]);
+    let target = target_with(&[".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    let old = first_repo_commit(&env);
+    let new = commit_skills(&source, &[("blocked", CLAUDE_FIELD), ("moved", GROK_FIELD)]);
+
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 1);
+    let blocked = grok_mismatch_error("blocked", "1 field of claude-code (context)");
+    assert!(
+        stderr(&updated).contains(&blocked) && stderr(&updated).ends_with(&summary(1, 0, 1)),
+        "{}",
+        stderr(&updated)
+    );
+    assert_eq!(
+        read(skill_file(&target, ".grok", "blocked")),
+        skill_md("blocked", "")
+    );
+    assert_eq!(
+        read(skill_file(&target, ".grok", "moved")),
+        skill_md("moved", GROK_FIELD)
+    );
+    let records = first_records(&env);
+    assert_eq!(records[0]["name"], "blocked");
+    assert_eq!(records[0]["commit"], old.as_str());
+    assert_eq!(records[1]["name"], "moved");
+    assert_eq!(records[1]["commit"], new.as_str());
+}
+
+#[test]
+fn update_and_set_asset_keep_an_accepted_mismatch_without_a_flag() {
+    // the skill has no tag for its coding agent: update must not remove it as gone
+    let env = Env::new();
+    let _source = skill_source(&env, "src", &[("foo", CLAUDE_FIELD)]);
+    let target = target_with(&[".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir, "--agent", "grok-build"]);
+    let config = env.config_json();
+    let skill = skill_file(&target, ".grok", "foo");
+
+    let updated = env.run_ok(&["update", dir]);
+    assert!(
+        stderr(&updated).ends_with(&summary(0, 1, 0)),
+        "{}",
+        stderr(&updated)
+    );
+    assert_eq!(env.config_json(), config);
+
+    let off = set_asset(&env, &target, "skill", &["off", "foo"]);
+    assert_eq!(code(&off), 0, "{}", stderr(&off));
+    assert!(!skill.exists());
+    assert_eq!(first_records(&env)[0]["mismatch"], true);
+
+    let on = set_asset(&env, &target, "skill", &["on", "foo"]);
+    assert_eq!(code(&on), 0, "{}", stderr(&on));
+    assert_eq!(read(&skill), skill_md("foo", CLAUDE_FIELD));
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn update_does_not_suggest_a_skill_deployed_to_one_of_two_folders_as_new() {
+    // the user chose one folder; a hint at each update would never go away
+    let env = Env::new();
+    let source = skill_source(&env, "src", &[("foo", "")]);
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir, "--agent", "claude-code"]);
+
+    let updated = env.run_ok(&["update", dir]);
+    assert!(
+        !stderr(&updated).contains("new assets"),
+        "{}",
+        stderr(&updated)
+    );
+
+    // a skill without any record is new, also when no coding agent accepts it
+    commit_skills(&source, &[("bar", UNKNOWN_FIELD)]);
+    let updated = env.run_ok(&["update", dir]);
+    assert!(
+        stderr(&updated).contains(&new_assets_hint("src", target.path(), " --agent <id>")),
+        "{}",
+        stderr(&updated)
+    );
+}
+
+#[test]
+fn update_hint_names_agent_only_when_the_suggested_deploy_needs_it() {
+    let env = Env::new();
+    let source = skill_source(&env, "src", &[("foo", "")]);
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir, "--agent", "claude-code"]);
+
+    // one folder accepts the fields: the plain command works
+    commit_skills(&source, &[("for-claude", CLAUDE_FIELD)]);
+    let updated = env.run_ok(&["update", dir]);
+    assert!(
+        stderr(&updated).contains(&new_assets_hint("src", target.path(), "")),
+        "{}",
+        stderr(&updated)
+    );
+
+    // both folders match: the plain command would stop
+    commit_skills(&source, &[("shared", "")]);
+    let updated = env.run_ok(&["update", dir]);
+    assert!(
+        stderr(&updated).contains(&format!(
+            "{}  {AGENT_SCOPE}",
+            new_assets_hint("src", target.path(), " --agent <id>")
+        )),
+        "{}",
+        stderr(&updated)
+    );
+}
+
+#[test]
+fn deploy_writes_an_asset_again_when_the_folder_of_its_record_is_gone() {
+    let env = Env::new();
+    let _source = skill_source(&env, "src", &[("shared", ""), ("for-grok", GROK_FIELD)]);
+    let target = target_with(&[".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    std::fs::remove_dir_all(target.path().join(".grok")).expect("remove folder");
+    std::fs::create_dir(target.path().join(".claude")).expect("create folder");
+
+    // the class rules apply: the present folder does not accept the Grok Build skill
+    let config = env.config_json();
+    let undecided = env.run(&["deploy", "src", dir]);
+    assert_eq!(code(&undecided), 1, "{}", stderr(&undecided));
+    assert!(
+        stderr(&undecided).contains("error: skill for-grok: grok-build: "),
+        "{}",
+        stderr(&undecided)
+    );
+    assert_eq!(env.config_json(), config);
+
+    let deployed = env.run_ok(&["deploy", "src", dir, "shared"]);
+    assert_eq!(
+        stdout(&deployed),
+        "written\tclaude-code\tskill\tshared\tsrc\n"
+    );
+}
+
+#[test]
+fn update_moves_the_other_records_when_the_folder_of_one_is_gone() {
+    let env = Env::new();
+    let source = skill_source(&env, "src", &[("foo", "")]);
+    let target = target_with(&[".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    std::fs::remove_dir_all(target.path().join(".grok")).expect("remove folder");
+    std::fs::create_dir(target.path().join(".claude")).expect("create folder");
+    env.run_ok(&["deploy", "src", dir]);
+    let new = commit_skills(&source, &[("foo", "license: MIT\n")]);
+
+    let updated = env.run_ok(&["update", dir]);
+    assert!(
+        stderr(&updated).contains("warning: grok-build skill foo: the grok-build folder is absent"),
+        "{}",
+        stderr(&updated)
+    );
+    let records = first_records(&env);
+    let commit_of = |id: &str| {
+        let record = records.iter().find(|record| record["coding_agent"] == id);
+        record.expect("record")["commit"].clone()
+    };
+    assert_eq!(commit_of("claude-code"), new.as_str());
+    assert_ne!(commit_of("grok-build"), new.as_str());
+}
+
+#[test]
+fn deploy_into_an_added_folder_names_the_agent_flag() {
+    // the assets stay in the folder of their records: the user must learn how to copy them
+    let env = Env::new();
+    let _source = skill_source(&env, "src", &[("foo", "")]);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    std::fs::create_dir(target.path().join(".grok")).expect("create folder");
+
+    let again = env.run_ok(&["deploy", "src", dir]);
+    let hint = format!(
+        "nothing to deploy for grok-build\n\
+         hint: to copy the deployed assets there, add --agent grok-build\n  {AGENT_SCOPE}"
+    );
+    assert!(stderr(&again).contains(&hint), "{}", stderr(&again));
+}
+
+/// Makes each write of the skill in `skill_dir` fail while the returned value lives: Windows does
+/// not rename a folder with a file that is open without delete sharing
+#[cfg(windows)]
+fn block_skill_write(skill_dir: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(skill_dir.join("SKILL.md"))
+        .expect("open SKILL.md");
+    Some(file)
+}
+
+/// Makes each write of the skill in `skill_dir`, and of no other skill, fail while the returned
+/// value lives: a read-only folder with a file is at its temp path, so it cannot be removed.
+/// `None` when the user ignores permissions (root)
+#[cfg(unix)]
+fn block_skill_write(skill_dir: &Path) -> Option<ReadOnlyFolder> {
+    use std::os::unix::fs::PermissionsExt;
+    let name = skill_dir.file_name().expect("skill name").to_string_lossy();
+    let temp = skill_dir.with_file_name(format!(".{name}.cadep-tmp"));
+    std::fs::create_dir(&temp).expect("create the temp folder");
+    std::fs::write(temp.join("kept"), b"").expect("write a file");
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o555))
+        .expect("block the folder");
+    let blocked = ReadOnlyFolder(temp);
+    let ignored = std::fs::write(blocked.0.join("probe"), b"").is_ok();
+    (!ignored).then_some(blocked)
+}
+
+#[cfg(unix)]
+struct ReadOnlyFolder(PathBuf);
+
+#[cfg(unix)]
+impl Drop for ReadOnlyFolder {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        // best effort: a folder that stays fails the next write of the test
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn update_with_a_failed_write_restores_the_mismatch_state() {
+    // the write of `zed` succeeds and saves the config, which would persist a state of `foo` that
+    // is not restored
+    let env = Env::new();
+    let source = skill_source(&env, "src", &[("foo", ""), ("zed", "")]);
+    let target = target_with(&[".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    let skill_dir = target.path().join(".grok").join("skills").join("foo");
+    if block_skill_write(&skill_dir).is_none() {
+        eprintln!("skipped: this user ignores folder permissions");
+        return;
+    }
+    let failed_update = |args: &[&str]| {
+        let before = env.config_json();
+        let blocked = block_skill_write(&skill_dir).expect("blocked write");
+        let updated = env.run(args);
+        drop(blocked);
+        assert_eq!(code(&updated), 1, "{}", stderr(&updated));
+        assert!(
+            stderr(&updated).contains("error: grok-build skill foo: cannot "),
+            "{}",
+            stderr(&updated)
+        );
+        assert!(
+            stdout(&updated).contains("written\tgrok-build\tskill\tzed\tsrc\n"),
+            "{}",
+            stdout(&updated)
+        );
+        assert_eq!(
+            env.config_json()["targets"][0]["records"][0],
+            before["targets"][0]["records"][0]
+        );
+    };
+
+    // a new mismatch is not accepted when its write fails
+    commit_skills(&source, &[("foo", CLAUDE_FIELD), ("zed", "license: a\n")]);
+    failed_update(&["update", dir, "--allow-mismatch"]);
+    assert_eq!(first_records(&env)[0].get("mismatch"), None);
+    env.run_ok(&["update", dir, "--allow-mismatch"]);
+    assert_eq!(first_records(&env)[0]["mismatch"], true);
+
+    // an accepted mismatch stays when the write of a matching version fails
+    commit_skills(
+        &source,
+        &[("foo", "license: MIT\n"), ("zed", "license: b\n")],
+    );
+    failed_update(&["update", dir]);
+    assert_eq!(first_records(&env)[0]["mismatch"], true);
+}
+
+/// Target with both folders and skill `foo` of `src` in `.grok` only; `other` has `foo` too.
+/// Returns the sources, which own the repos
+fn takeover_across_folders(env: &Env) -> (TempDir, [common::Source; 2]) {
+    let first = skill_source(env, "src", &[("foo", "")]);
+    let second = skill_source(env, "other", &[("foo", "license: MIT\n")]);
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir, "--agent", "grok-build"]);
+    (target, [first, second])
+}
+
+#[test]
+fn deploy_of_a_name_deployed_from_another_alias_in_another_folder_fails() {
+    let env = Env::new();
+    let (target, _sources) = takeover_across_folders(&env);
+    let dir = path_str(target.path());
+    let config = env.config_json();
+
+    for force in [&[][..], &["--force"]] {
+        let args = ["deploy", "other", dir, "--agent", "claude-code"];
+        let deployed = env.run(&[&args[..], force].concat());
+        assert_eq!(code(&deployed), 1);
+        assert!(
+            stderr(&deployed).contains(
+                "error: claude-code skill foo: foo already deployed from src\n  --replace replaces it\n"
+            ),
+            "{}",
+            stderr(&deployed)
+        );
+        assert!(!skill_file(&target, ".claude", "foo").exists());
+        assert_eq!(env.config_json(), config);
+    }
+}
+
+#[test]
+fn deploy_with_replace_takes_over_a_copy_in_another_folder() {
+    let env = Env::new();
+    let (target, _sources) = takeover_across_folders(&env);
+    let dir = path_str(target.path());
+
+    let args = [
+        "deploy",
+        "other",
+        dir,
+        "--agent",
+        "claude-code",
+        "--replace",
+    ];
+    let replaced = env.run_ok(&args);
+    assert_eq!(
+        stdout(&replaced),
+        "replaced\tclaude-code\tskill\tfoo\tother\n\
+         removed\tgrok-build\tskill\tfoo\tsrc\n"
+    );
+    assert!(
+        stderr(&replaced)
+            .contains("warning: grok-build skill foo: replaced the copy from src\n  removed\n")
+            && stderr(&replaced).contains(
+                "done: 1 written, 1 deleted, 0 updated, 0 skipped, errors: 0, warnings: 1\n"
+            ),
+        "{}",
+        stderr(&replaced)
+    );
+    assert_eq!(
+        read(skill_file(&target, ".claude", "foo")),
+        skill_md("foo", "license: MIT\n")
+    );
+    assert!(
+        !target
+            .path()
+            .join(".grok")
+            .join("skills")
+            .join("foo")
+            .exists()
+    );
+    assert_eq!(record_keys(&env), ["skill foo other"]);
+}
+
+#[test]
+fn deploy_with_replace_of_a_changed_copy_in_another_folder_needs_force() {
+    let env = Env::new();
+    let (target, _sources) = takeover_across_folders(&env);
+    let dir = path_str(target.path());
+    let old = skill_file(&target, ".grok", "foo");
+    std::fs::write(&old, b"mine\n").expect("edit skill");
+    let config = env.config_json();
+    let args = [
+        "deploy",
+        "other",
+        dir,
+        "--replace",
+        "--agent",
+        "claude-code",
+    ];
+
+    // two routed folders report the changed copy once
+    let both = [&args[..], &["--agent", "grok-build"]].concat();
+    for args in [&args[..], &both] {
+        let replaced = env.run(args);
+        assert_eq!(code(&replaced), 1);
+        assert!(
+            stderr(&replaced).contains("error: grok-build skill foo: changed file conflict:")
+                && stderr(&replaced).ends_with(&summary(0, 0, 1)),
+            "{}",
+            stderr(&replaced)
+        );
+        assert!(!skill_file(&target, ".claude", "foo").exists());
+        assert_eq!(read(&old), b"mine\n");
+        assert_eq!(env.config_json(), config);
+    }
+
+    env.run_ok(&[&args[..], &["--force"]].concat());
+    assert!(!old.exists());
+    assert_eq!(record_keys(&env), ["skill foo other"]);
+}
+
+#[test]
+fn deploy_with_replace_keeps_the_old_copy_when_the_new_write_fails() {
+    let env = Env::new();
+    let (target, _sources) = takeover_across_folders(&env);
+    let dir = path_str(target.path());
+    // a file in place of the skills folder
+    std::fs::write(target.path().join(".claude").join("skills"), b"").expect("block skills");
+    let config = env.config_json();
+
+    let args = [
+        "deploy",
+        "other",
+        dir,
+        "--agent",
+        "claude-code",
+        "--replace",
+    ];
+    let replaced = env.run(&args);
+    assert_eq!(code(&replaced), 1);
+    assert!(
+        stderr(&replaced).contains("error: claude-code skill foo: cannot "),
+        "{}",
+        stderr(&replaced)
+    );
+    assert_eq!(
+        read(skill_file(&target, ".grok", "foo")),
+        skill_md("foo", "")
+    );
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn deploy_with_replace_drops_the_record_of_an_absent_folder() {
+    let env = Env::new();
+    let (target, _sources) = takeover_across_folders(&env);
+    let dir = path_str(target.path());
+    std::fs::remove_dir_all(target.path().join(".grok")).expect("remove folder");
+
+    let replaced = env.run_ok(&["deploy", "other", dir, "--replace"]);
+    assert!(
+        stderr(&replaced)
+            .contains("done: 1 written, 0 deleted, 1 updated, 0 skipped, errors: 0, warnings: 1\n"),
+        "{}",
+        stderr(&replaced)
+    );
+    assert!(!target.path().join(".grok").exists());
+    assert_eq!(record_keys(&env), ["skill foo other"]);
+}
+
+#[test]
+fn update_skips_an_inactive_mismatch_of_an_absent_folder_with_a_warning() {
+    let env = Env::new();
+    let source = skill_source(&env, "src", &[("foo", "")]);
+    let target = target_with(&[".grok"]);
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    let off = set_asset(&env, &target, "skill", &["off", "foo"]);
+    assert_eq!(code(&off), 0, "{}", stderr(&off));
+    std::fs::remove_dir_all(target.path().join(".grok")).expect("remove folder");
+    let records = first_records(&env);
+    commit_skills(&source, &[("foo", CLAUDE_FIELD)]);
+
+    let updated = env.run_ok(&["update", dir]);
+    assert!(
+        stderr(&updated).contains("warning: grok-build skill foo: the grok-build folder is absent"),
+        "{}",
+        stderr(&updated)
+    );
+    assert_eq!(first_records(&env), records);
 }

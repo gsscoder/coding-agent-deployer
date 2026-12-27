@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use crate::agents::{Frontmatter, PROFILES, check_name, is_windows_reserved};
+use crate::agents::{Frontmatter, PROFILES, SKILL_SPEC_FIELDS, check_name, is_windows_reserved};
 use crate::git::Tree;
 use crate::state::{Asset, Kind};
 
@@ -59,6 +59,7 @@ fn invalid(kind: Kind, name: &str, path: &str, reason: String) -> Asset {
         name: name.to_string(),
         path: path.to_string(),
         tags: Vec::new(),
+        fields: Vec::new(),
         invalid: Some(reason),
     }
 }
@@ -105,25 +106,45 @@ fn skill(root: &str, paths: &[&str], skill_md: &str) -> Asset {
         .iter()
         .filter_map(|path| path.strip_prefix(root)?.strip_prefix('/'))
         .collect();
-    let invalid = check_skill(name, &files, skill_md).err();
-    let tags = match invalid {
-        Some(_) => Vec::new(),
-        None => PROFILES
-            .iter()
-            .map(|profile| profile.id.to_string())
-            .collect(),
+    let fields = match check_skill(name, &files, skill_md) {
+        Ok(fields) => fields,
+        Err(reason) => return invalid(Kind::Skill, name, root, reason),
     };
+    let tags = PROFILES
+        .iter()
+        .filter(|profile| profile.accepts_skill(&fields))
+        .map(|profile| profile.id.to_string())
+        .collect();
     Asset {
         kind: Kind::Skill,
         name: name.to_string(),
         path: root.to_string(),
         tags,
-        invalid,
+        fields,
+        invalid: None,
     }
 }
 
+/// Class of a valid skill: the id of the only coding agent that accepts all its fields, `shared`
+/// (more than one), `unknown` (a field that no coding agent accepts), or `mixed`
+pub fn skill_class(asset: &Asset) -> &str {
+    let is_known = |field: &String| {
+        PROFILES
+            .iter()
+            .any(|profile| profile.accepts_skill_field(field))
+    };
+    match asset.tags.as_slice() {
+        [id] => id,
+        [] if asset.fields.iter().all(is_known) => "mixed",
+        [] => "unknown",
+        _ => "shared",
+    }
+}
+
+/// Returns the distinct frontmatter fields outside the specification, or the reason why the skill
+/// is invalid.
 /// `files`: paths relative to the skill root
-fn check_skill(name: &str, files: &[&str], skill_md: &str) -> Result<(), String> {
+fn check_skill(name: &str, files: &[&str], skill_md: &str) -> Result<Vec<String>, String> {
     let frontmatter = Frontmatter::parse(skill_md).ok_or("SKILL.md has no frontmatter")?;
     let declared = frontmatter.get("name").map_or("", |field| field.value);
     if declared != name {
@@ -164,7 +185,12 @@ fn check_skill(name: &str, files: &[&str], skill_md: &str) -> Result<(), String>
             }
         }
     }
-    Ok(())
+    Ok(frontmatter
+        .keys()
+        .into_iter()
+        .filter(|key| !SKILL_SPEC_FIELDS.contains(key))
+        .map(str::to_string)
+        .collect())
 }
 
 fn is_safe_component(component: &str) -> bool {
@@ -208,6 +234,7 @@ fn agent(path: &str, text: &str) -> Asset {
         name,
         path: path.to_string(),
         tags,
+        fields: Vec::new(),
         invalid,
     }
 }
@@ -251,6 +278,7 @@ fn mark_duplicates(assets: &mut [Asset]) {
         if reason.is_some() {
             asset.invalid = reason;
             asset.tags.clear();
+            asset.fields.clear();
         }
     }
 }
@@ -298,6 +326,7 @@ mod tests {
             name: name.to_string(),
             path: path.to_string(),
             tags,
+            fields: Vec::new(),
             invalid: invalid.map(str::to_string),
         }
     }
@@ -607,6 +636,108 @@ mod tests {
                 asset(Kind::Skill, "com1", "skills/com1", Some(&reason("com1"))),
                 asset(Kind::Skill, "console", "skills/console", None),
                 asset(Kind::Skill, "nul", "skills/nul", Some(&reason("nul"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn skill_tags_and_class_follow_the_frontmatter_fields() {
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static str,
+        );
+        let cases: [Case; 9] = [
+            ("", &[], &["claude-code", "grok-build"], "shared"),
+            (
+                "license: MIT\nmodel: x\n",
+                &["model"],
+                &["claude-code", "grok-build"],
+                "shared",
+            ),
+            // nested keys do not count
+            (
+                "metadata:\n  context: x\n  foo: x\n",
+                &[],
+                &["claude-code", "grok-build"],
+                "shared",
+            ),
+            (
+                "context: fork\n",
+                &["context"],
+                &["claude-code"],
+                "claude-code",
+            ),
+            // repeated keys count once
+            (
+                "context: fork\ncontext: x\n",
+                &["context"],
+                &["claude-code"],
+                "claude-code",
+            ),
+            (
+                "when-to-use: x\n",
+                &["when-to-use"],
+                &["grok-build"],
+                "grok-build",
+            ),
+            (
+                "when-to-use: x\ncontext: fork\n",
+                &["context", "when-to-use"],
+                &[],
+                "mixed",
+            ),
+            ("foo: x\n", &["foo"], &[], "unknown"),
+            // `unknown` wins over the fields of coding agents
+            (
+                "when-to-use: x\nfoo: x\ncontext: fork\n",
+                &["context", "foo", "when-to-use"],
+                &[],
+                "unknown",
+            ),
+        ];
+        for (extra, fields, tags, class) in cases {
+            let skill_md = format!("---\nname: foo\ndescription: d\n{extra}---\n");
+            let assets = run(&[("skills/foo/SKILL.md", &skill_md)]);
+            assert_eq!(assets[0].invalid, None, "{extra:?}");
+            assert_eq!(assets[0].fields, fields, "{extra:?}");
+            assert_eq!(assets[0].tags, tags, "{extra:?}");
+            assert_eq!(skill_class(&assets[0]), class, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn only_valid_skills_have_fields() {
+        let with_field = "---\nname: foo\ndescription: d\ncontext: fork\n---\n";
+        let assets = run(&[
+            ("agents/foo.md", with_field),
+            ("skills/a/foo/SKILL.md", with_field),
+            ("skills/b/foo/SKILL.md", with_field),
+            ("skills/bar/SKILL.md", with_field),
+        ]);
+        assert_eq!(
+            assets,
+            [
+                asset(Kind::Agent, "foo", "agents/foo.md", None),
+                asset(
+                    Kind::Skill,
+                    "bar",
+                    "skills/bar",
+                    Some("name `foo` in SKILL.md differs from directory name `bar`")
+                ),
+                asset(
+                    Kind::Skill,
+                    "foo",
+                    "skills/a/foo",
+                    Some("duplicate name, also at `skills/b/foo`")
+                ),
+                asset(
+                    Kind::Skill,
+                    "foo",
+                    "skills/b/foo",
+                    Some("duplicate name, also at `skills/a/foo`")
+                ),
             ]
         );
     }
