@@ -325,7 +325,7 @@ impl Layout {
     }
 
     /// Cells padded to the column widths; the kind is cyan (agent) or orange (skill), the name is
-    /// gold
+    /// gold, the `written` action is white on dark green
     fn row(&self, cells: &[&str]) -> String {
         let line: String = cells
             .iter()
@@ -336,6 +336,8 @@ impl Layout {
                 let pad = (width + 1).saturating_sub(cell.chars().count());
                 let paint = match i {
                     _ if !self.color => "",
+                    // explicit foreground and background: readable on dark and light themes
+                    0 if *cell == "written" => "\x1b[48;2;31;92;46;38;2;255;255;255m",
                     i if i == self.kind_at && *cell == "agent" => "\x1b[36m",
                     i if i == self.kind_at && *cell == "skill" => "\x1b[38;2;255;140;0m",
                     i if i == self.kind_at + 1 => "\x1b[38;2;255;215;0m",
@@ -344,7 +346,7 @@ impl Layout {
                 if paint.is_empty() {
                     format!("{cell}{:pad$}", "")
                 } else {
-                    format!("{paint}{cell}\x1b[39m{:pad$}", "")
+                    format!("{paint}{cell}\x1b[39;49m{:pad$}", "")
                 }
             })
             .collect();
@@ -480,11 +482,12 @@ mod tests {
         layout.color = true;
         assert_eq!(
             layout.row(&["written", "skill", "ab", "src"]),
-            "written  \x1b[38;2;255;140;0mskill\x1b[39m \x1b[38;2;255;215;0mab\x1b[39m     src"
+            "\x1b[48;2;31;92;46;38;2;255;255;255mwritten\x1b[39;49m  \
+             \x1b[38;2;255;140;0mskill\x1b[39;49m \x1b[38;2;255;215;0mab\x1b[39;49m     src"
         );
         assert_eq!(
             layout.row(&["removed", "agent", "abcdef"]),
-            "removed  \x1b[36magent\x1b[39m \x1b[38;2;255;215;0mabcdef\x1b[39m"
+            "removed  \x1b[36magent\x1b[39;49m \x1b[38;2;255;215;0mabcdef\x1b[39;49m"
         );
     }
 }
