@@ -5,13 +5,13 @@ CLI `cadep` that deploys coding agent assets (agents, skills) from git sources i
 Flow: register a source (alias) → deploy its assets into a target → turn assets on/off, update or undeploy them.
 
 ## Core Technologies
-Rust 2024 (latest stable, pinned with `rust-version`), one executable, synchronous code only, no async runtime.
+Rust 2024 (latest stable, minimum version set with `rust-version`), one executable, synchronous code only, no async runtime.
 Rust crates: `clap` (derive), `serde` + `serde_json`, `anyhow`, `dirs`, `dialoguer` (`MultiSelect` only); dev only: `tempfile`, `portable-pty`.
 Runtime dependency: `git` CLI on `PATH`; no HTTP, TLS, archive or YAML crates.
 Coding agents: Claude Code (`claude-code`) and Grok Build (`grok-build`). Platforms: Windows and Linux.
 
 ## Layers
-- Config — central `cadep.json` at user level: sources (alias, URL, ref, commit) and targets with their records
+- Config — central `cadep.json` at user level: sources in `repos[]` (alias, URL, ref, commit; CLI `repo`) and targets with their records
 - Source access — bare repo cache per source; fetch, list and read blobs only through the `git` CLI
 - Discovery — finds skills and agent candidates in one commit, validates frontmatter, tags assets per coding agent; result in the scan cache
 - Coding agent profiles — static table: coding agent folder, agent and skill locations, agent check, reload hint
@@ -33,7 +33,7 @@ Coding agents: Claude Code (`claude-code`) and Grok Build (`grok-build`). Platfo
 - Backward compatibility is not required when changing existing features
 
 ## Memory
-The development documents are in the `memory-bank/` — they primarily focus on specific feature implementation details
+The development documents are in the `memory-bank/`: architecture and specific feature implementation details
 
 ## Output
 - Code: match the architectural and stylistic conventions of the existing codebase
@@ -42,6 +42,7 @@ The development documents are in the `memory-bank/` — they primarily focus on 
 - Markdown: compact, no linting compliance, formatting identical to this file
 
 ## Generated Prompts
+Applies to AI-targeted text: subagent prompts, skills, `memory-bank/` and this file
 - Lowercase sentence starts; capitals aren't required at the beginning of a sentence or after a period
 - Drop the trailing period when a line break already ends the sentence
 - Keep blank lines only where they carry meaning (separating distinct blocks); no filler blank lines
@@ -49,13 +50,19 @@ The development documents are in the `memory-bank/` — they primarily focus on 
 - Leave already-tight prose alone — don't rewrite what already meets these points
 
 ## Rust Code Standards
-- Avoid `.unwrap()`, `.expect()` and panics; return `Result`/`Option`, propagate errors with `?`, and add context with `anyhow`
+- Avoid `.unwrap()`, `.expect()` and panics outside tests; return `Result`/`Option`, propagate errors with `?`, and add context with `anyhow`
 - Never use `unsafe` unless strictly necessary; isolate it, document its safety invariants, and justify why safe Rust is insufficient
 - Avoid `clone()` and unnecessary allocations; prefer borrowing (`&T`, `&mut T`), references, and zero-cost abstractions
-- Never suppress compiler warnings or use broad lint allowances; enforce idiomatic Rust with `clippy`, `rustfmt`, and strict compiler lints (`#![deny(warnings)]` where appropriate)
+- Never suppress compiler warnings or use broad lint allowances; enforce idiomatic Rust with `clippy`, `rustfmt`, and strict lints in the `Cargo.toml` `[lints]` table, never `#![deny(warnings)]` in code
+
+## Verification
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+- `cargo test -- --ignored` runs the smoke tests in `tests/smoke/`: network source and terminal runs (`portable-pty`)
+- `tests/run-tests-wsl.ps1` runs the tests on Linux (WSL) from Windows
 
 ## Operational Rules
-- NEVER touch files in `.agent-files/`: do not read, search or edit them
+- NEVER touch files in `.agent-files/`: do not read, search or edit them; `rg` skips them through `.ignore`, other tools need an explicit exclusion (`grep -r --exclude-dir=.agent-files --exclude-dir=target`, `git grep -- ':!.agent-files'`)
+- Always load a skill that matches the task, whatever its size
 - For complex requests, start by reading file `memory-bank/architecture.md` before analyzing any code
 - Read files in `memory-bank` only when required by the current task; scan filenames first and read file contents only if they are relevant to the task
 - If a code change makes a `memory-bank/` file outdated, you may update that file to match the code; keep its AI-oriented style
@@ -70,14 +77,3 @@ Work directly by default; use a subagent only for:
 - independent parallel workstreams
 - independent review of your own output
 If I explicitly ask for a subagent or for direct work, do what I ask, even if it contradicts these rules
-Always load a skill that matches the task, whatever its size
-
-## Guardrails
-Where a request conflicts with a guardrail, follow the guardrail and say why
-
-### Design & Scope — Code Minimally
-- Simplicity Over Abstraction: Write the simplest solution that meets the requirements. Avoid speculative features, abstractions for single-use code, unrequested configurability, and error handling for impossible cases. If a construction could be materially shorter without losing correctness, rewrite it — ask whether a senior engineer would call it overcomplicated
-- Surgical Scope: Every changed line should trace directly to the current task. Match the surrounding style even where you'd choose differently. Remove imports, variables, and comments that *your* changes made obsolete, but never modify, reformat, or delete code or comments orthogonal to the task. If you notice unrelated dead code, mention it — don't delete it
-
-### Execution — Verify Against Goals
-- Drive Toward Success Criteria: "fix the bug" → write a failing test that reproduces it, then make it pass
