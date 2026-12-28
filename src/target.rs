@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agents::{PROFILES, Profile};
-use crate::asset_files::{FileState, detect, read_asset, remove_path, write_asset};
+use crate::asset_files::{FileState, check_removal, detect, read_asset, remove_path, write_asset};
 use crate::report::Report;
 use crate::state::{self, Config, Kind, Record, RepoEntry, Target, printable, short};
 
@@ -93,6 +93,18 @@ impl TargetDir {
         self.coding_agents.iter().any(|profile| profile.id == id)
     }
 
+    /// Error when the coding agent folder of coding agent `id` is absent from this target; it names
+    /// that folder, unless the target has no coding agent folder at all
+    pub fn require_coding_agent(&self, id: &str) -> Result<()> {
+        if self.has_coding_agent(id) {
+            return Ok(());
+        }
+        if self.coding_agents.is_empty() {
+            return Err(self.missing_folder_error());
+        }
+        bail!("no {} folder in {}", profile(id)?.folder, self.key);
+    }
+
     /// Index of this target in `config.targets`; keys compare case-insensitively on Windows
     pub fn position_in(&self, config: &Config) -> Option<usize> {
         config.targets.iter().position(|entry| {
@@ -144,6 +156,12 @@ impl TargetDir {
         })
     }
 
+    /// Location of `record` with links resolved, equal for two records that share their files
+    /// through a linked folder; `None` when it does not exist
+    pub fn resolved_location(&self, record: &Record) -> Option<PathBuf> {
+        fs::canonicalize(self.location(record).ok()?).ok()
+    }
+
     /// Change detection against the files of `record` at its pinned commit; its alias must be
     /// registered in `config`; inactive records get no flags and no source access
     pub fn inspect(&self, config: &Config, record: &Record) -> Result<FileState> {
@@ -151,6 +169,12 @@ impl TargetDir {
         if !record.active {
             return Ok(FileState::default());
         }
+        self.compare_files(record, url)
+    }
+
+    /// Files at the location of `record`, active or not, against those at its pinned commit;
+    /// `url`: source of its alias
+    pub fn compare_files(&self, record: &Record, url: &str) -> Result<FileState> {
         detect(&self.location(record)?, &read_asset(record, url)?).map_err(escaped)
     }
 
@@ -162,6 +186,16 @@ impl TargetDir {
         }
         if self.inspect(config, record)?.changed {
             bail!(self.changed_conflict(record)?);
+        }
+        Ok(())
+    }
+
+    /// The checks of `off` for `record`, without a delete: changed-file conflict (unless
+    /// `force`) and path safety
+    pub fn check_off(&self, config: &Config, record: &Record, force: bool) -> Result<()> {
+        self.check_unchanged(config, record, force)?;
+        if let Some(folder) = self.coding_agent_folder(record)? {
+            check_removal(&folder, &self.location(record)?)?;
         }
         Ok(())
     }

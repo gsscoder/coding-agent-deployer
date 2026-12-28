@@ -10,7 +10,7 @@ use crate::deploy;
 use crate::pattern::matches_asset;
 use crate::repo;
 use crate::report::Report;
-use crate::state::{self, Asset, Config, Record, Scan};
+use crate::state::{self, Asset, Config, Record, Scan, quote};
 use crate::target::{self, TargetDir};
 
 pub fn run(target: &Path, force: bool, allow_mismatch: bool) -> Result<ExitCode> {
@@ -424,12 +424,6 @@ fn picked(patterns: Option<&[String]>, asset: &Asset) -> bool {
     patterns.is_none_or(|patterns| patterns.iter().any(|pattern| matches_asset(pattern, asset)))
 }
 
-/// `text` as one argument for bash and PowerShell
-fn quote(text: &str) -> String {
-    let mark = if text.contains('\'') { '"' } else { '\'' };
-    format!("{mark}{text}{mark}")
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -544,11 +538,5 @@ mod tests {
         // a skill that no coding agent accepts can still be deployed
         assert!(has_new(vec![asset(Kind::Skill, "bar", &[], &["x"])]));
         assert!(!has_new(vec![asset(Kind::Agent, "bar", &[], &[])]));
-    }
-
-    #[test]
-    fn quote_uses_double_quotes_only_for_a_single_quote() {
-        assert_eq!(quote("review-*"), "'review-*'");
-        assert_eq!(quote("team's/*"), "\"team's/*\"");
     }
 }

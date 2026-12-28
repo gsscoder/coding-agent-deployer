@@ -237,12 +237,9 @@ fn create_dir(folder: &Path, dir: &Path) -> Result<()> {
 
 /// Deletes the file or directory at `path`; true when it existed; an absent path is not an error
 pub fn remove_path(folder: &Path, path: &Path) -> Result<bool> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    let Some(metadata) = check_removal(folder, path)? else {
+        return Ok(false);
     };
-    check_entry_inside(folder, path)?;
     if metadata.is_dir() {
         fs::remove_dir_all(path)
     } else {
@@ -250,6 +247,17 @@ pub fn remove_path(folder: &Path, path: &Path) -> Result<bool> {
     }
     .with_context(|| format!("cannot delete {}", path.display()))?;
     Ok(true)
+}
+
+/// The checks of `remove_path` without the delete; `None` when `path` does not exist
+pub fn check_removal(folder: &Path, path: &Path) -> Result<Option<fs::Metadata>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    check_entry_inside(folder, path)?;
+    Ok(Some(metadata))
 }
 
 /// Path Safety guard before each write or delete: `path`, with links and `..` resolved, must be

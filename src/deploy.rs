@@ -267,9 +267,7 @@ fn chosen_agents(target: &TargetDir, agents: &[String]) -> Result<Vec<&'static s
         .iter()
         .filter(|profile| agents.iter().any(|id| id == profile.id))
     {
-        if !target.has_coding_agent(profile.id) {
-            bail!("no {} folder in {}", profile.folder, target.key);
-        }
+        target.require_coding_agent(profile.id)?;
         chosen.push(profile.id);
     }
     Ok(chosen)
@@ -712,10 +710,11 @@ fn remove_old_copies(
 /// True when the location of `old` is also the location of a record of `alias`, through a linked
 /// folder
 fn holds_new_copy(target: &TargetDir, records: &[Record], alias: &str, old: &Record) -> bool {
-    let resolved = |record: &Record| fs::canonicalize(target.location(record).ok()?).ok();
-    resolved(old).is_some_and(|location| {
+    target.resolved_location(old).is_some_and(|location| {
         records.iter().any(|record| {
-            record.alias == alias && record.active && resolved(record).as_ref() == Some(&location)
+            record.alias == alias
+                && record.active
+                && target.resolved_location(record).as_ref() == Some(&location)
         })
     })
 }

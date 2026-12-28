@@ -1782,11 +1782,18 @@ fn set_asset_without_records_of_the_kind_prints_a_message() {
     let target = claude_target();
     env.run_ok(&["deploy", "src", path_str(target.path())]);
 
-    let off = set_asset(&env, &target, "skill", &["off", "*"]);
-    assert_eq!(code(&off), 0, "{}", stderr(&off));
-    assert_eq!(stdout(&off), "");
-    let empty = format!("no skill assets deployed\n{}", summary(0, 0, 0));
-    assert!(stderr(&off).ends_with(&empty), "{}", stderr(&off));
+    // with `--agent` too: no record of the kind for any coding agent is not an error
+    for agents in [&[][..], &["--agent", "claude-code"]] {
+        let off = set_asset(&env, &target, "skill", &[&["off", "*"], agents].concat());
+        assert_eq!(code(&off), 0, "{agents:?}: {}", stderr(&off));
+        assert_eq!(stdout(&off), "", "{agents:?}");
+        let empty = format!("no skill assets deployed\n{}", summary(0, 0, 0));
+        assert!(
+            stderr(&off).ends_with(&empty),
+            "{agents:?}: {}",
+            stderr(&off)
+        );
+    }
 }
 
 #[test]
@@ -5483,4 +5490,405 @@ fn update_skips_an_inactive_mismatch_of_an_absent_folder_with_a_warning() {
         stderr(&updated)
     );
     assert_eq!(first_records(&env), records);
+}
+
+// set-asset --agent
+
+/// Target with both folders and the skills `foo` and `bar` of `src`: `foo` in each folder, `bar`
+/// in `.claude` only
+fn foo_in_both_folders(env: &Env) -> (common::Source, TempDir) {
+    let source = skill_source(env, "src", &[("foo", ""), ("bar", "")]);
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    let both = ["--agent", "claude-code", "--agent", "grok-build"];
+    env.run_ok(&[&["deploy", "src", dir, "foo"], &both[..]].concat());
+    env.run_ok(&["deploy", "src", dir, "bar", "--agent", "claude-code"]);
+    (source, target)
+}
+
+/// `config` with `active` = false in the first target's records of `name` of these coding agents
+fn with_copies_off(config: &serde_json::Value, name: &str, ids: &[&str]) -> serde_json::Value {
+    let mut config = config.clone();
+    let records = config["targets"][0]["records"]
+        .as_array_mut()
+        .expect("records");
+    for id in ids {
+        let record = records
+            .iter_mut()
+            .find(|record| record["coding_agent"] == *id && record["name"] == name)
+            .expect("record of the copy");
+        record["active"] = false.into();
+    }
+    config
+}
+
+#[test]
+fn set_asset_with_agent_changes_only_the_copy_of_that_coding_agent() {
+    // the purpose of the flag: off in one folder, on in the other
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let config = env.config_json();
+    let [claude, grok] = [".claude", ".grok"].map(|folder| skill_file(&target, folder, "foo"));
+
+    let off = set_asset(
+        &env,
+        &target,
+        "skill",
+        &["off", "foo", "--agent", "grok-build"],
+    );
+    assert_eq!(code(&off), 0, "{}", stderr(&off));
+    assert!(
+        stderr(&off).ends_with(&summary_with_deleted(0, 1, 0, 0)),
+        "{}",
+        stderr(&off)
+    );
+    assert!(!grok.exists());
+    assert_eq!(read(&claude), skill_md("foo", ""));
+    assert_eq!(
+        env.config_json(),
+        with_copies_off(&config, "foo", &["grok-build"])
+    );
+
+    let on = set_asset(
+        &env,
+        &target,
+        "skill",
+        &["on", "foo", "--agent", "grok-build"],
+    );
+    assert_eq!(code(&on), 0, "{}", stderr(&on));
+    // the active copy in `.claude` is not selected: it is not counted as skipped
+    assert!(stderr(&on).ends_with(&summary(1, 0, 0)), "{}", stderr(&on));
+    assert_eq!(read(&grok), skill_md("foo", ""));
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn set_asset_without_agent_or_with_both_ids_changes_both_copies() {
+    // scripts without the flag must keep their effect on all folders
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let config = env.config_json();
+    let copies = [".claude", ".grok"].map(|folder| skill_file(&target, folder, "foo"));
+
+    for agents in [
+        &[][..],
+        &["--agent", "claude-code", "--agent", "grok-build"],
+    ] {
+        let off = set_asset(&env, &target, "skill", &[&["off", "foo"], agents].concat());
+        assert_eq!(code(&off), 0, "{agents:?}: {}", stderr(&off));
+        assert!(copies.iter().all(|copy| !copy.exists()), "{agents:?}");
+        assert_eq!(
+            env.config_json(),
+            with_copies_off(&config, "foo", &["claude-code", "grok-build"]),
+            "{agents:?}"
+        );
+
+        let on = set_asset(&env, &target, "skill", &[&["on", "foo"], agents].concat());
+        assert_eq!(code(&on), 0, "{agents:?}: {}", stderr(&on));
+        for copy in &copies {
+            assert_eq!(read(copy), skill_md("foo", ""), "{agents:?}");
+        }
+        assert_eq!(env.config_json(), config, "{agents:?}");
+    }
+}
+
+#[test]
+fn set_asset_with_agent_without_records_of_the_kind_changes_nothing() {
+    let env = Env::new();
+    let (_source, _) = deploy_source(&env, "src");
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    // `.grok` has an agent: records of another kind do not count
+    env.run_ok(&["deploy", "src", dir, "skill:bar", "--agent", "claude-code"]);
+    env.run_ok(&["deploy", "src", dir, "agent:foo", "--agent", "grok-build"]);
+    let config = env.config_json();
+
+    // an id with records does not hide the id without records
+    for agents in [
+        &["--agent", "grok-build"][..],
+        &["--agent", "claude-code", "--agent", "grok-build"],
+    ] {
+        let off = set_asset(&env, &target, "skill", &[&["off", "*"], agents].concat());
+        assert_stopped(&off, "no skill assets deployed for grok-build");
+        assert_eq!(env.config_json(), config);
+        assert_eq!(read(skill_dir(&target, "bar").join("SKILL.md")), SKILL_BAR);
+    }
+}
+
+#[test]
+fn set_asset_with_an_unknown_agent_id_is_a_usage_error() {
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let config = env.config_json();
+
+    let off = set_asset(&env, &target, "skill", &["off", "foo", "--agent", "nope"]);
+    assert_eq!(code(&off), 2);
+    // the message lists the valid ids
+    assert!(
+        stderr(&off).contains("claude-code, grok-build"),
+        "{}",
+        stderr(&off)
+    );
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn set_asset_off_with_agent_of_a_deleted_folder_turns_the_record_off() {
+    // the flag filters records: it must not need the folder, as `deploy --agent` does
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let config = env.config_json();
+    std::fs::remove_dir_all(target.path().join(".grok")).expect("delete .grok");
+
+    let off = set_asset(
+        &env,
+        &target,
+        "skill",
+        &["off", "foo", "--agent", "grok-build"],
+    );
+    assert_eq!(code(&off), 0, "{}", stderr(&off));
+    assert_eq!(
+        env.config_json(),
+        with_copies_off(&config, "foo", &["grok-build"])
+    );
+    assert!(!target.path().join(".grok").exists());
+    assert_eq!(
+        read(skill_file(&target, ".claude", "foo")),
+        skill_md("foo", "")
+    );
+}
+
+#[test]
+fn set_asset_on_with_agent_of_a_deleted_folder_names_that_folder() {
+    // `.claude` is present: "no coding agent folder" would be false
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let agent = ["--agent", "grok-build"];
+    let off = set_asset(
+        &env,
+        &target,
+        "skill",
+        &[&["off", "foo"], &agent[..]].concat(),
+    );
+    assert_eq!(code(&off), 0, "{}", stderr(&off));
+    let config = env.config_json();
+    std::fs::remove_dir_all(target.path().join(".grok")).expect("delete .grok");
+
+    let on = set_asset(
+        &env,
+        &target,
+        "skill",
+        &[&["on", "foo"], &agent[..]].concat(),
+    );
+    let reason = format!("no .grok folder in {}", target_key(target.path()));
+    assert_stopped(&on, &reason);
+    assert_eq!(env.config_json(), config);
+    assert!(!target.path().join(".grok").exists());
+    assert_eq!(
+        read(skill_file(&target, ".claude", "foo")),
+        skill_md("foo", "")
+    );
+}
+
+/// Creates directory link `link` to `to`; a junction on Windows, which needs no symlink rights
+fn link_dir(to: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).expect("create link");
+    #[cfg(windows)]
+    {
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, to])
+            .output()
+            .expect("run mklink");
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+}
+
+/// `foo_in_both_folders` with `.grok` as a link to `.claude`
+fn foo_in_linked_folders(env: &Env) -> (common::Source, TempDir) {
+    let (source, target) = foo_in_both_folders(env);
+    let grok = target.path().join(".grok");
+    std::fs::remove_dir_all(&grok).expect("delete .grok");
+    link_dir(&target.path().join(".claude"), &grok);
+    (source, target)
+}
+
+#[test]
+fn set_asset_off_with_agent_keeps_files_that_a_linked_folder_shares_with_an_active_record() {
+    let env = Env::new();
+    let (_source, target) = foo_in_linked_folders(&env);
+    let config = env.config_json();
+    let copy = skill_file(&target, ".claude", "foo");
+
+    // `--force` does not override the refusal
+    for force in [&[][..], &["--force"]] {
+        let args = [&["off", "foo", "--agent", "grok-build"], force].concat();
+        let off = set_asset(&env, &target, "skill", &args);
+        // the named command keeps `--force`
+        let flag = if force.is_empty() { "" } else { " --force" };
+        let reason = format!(
+            "grok-build skill foo: linked folder conflict: claude-code skill foo has the same \
+             files and stays on\n  without --agent, both go off: cadep set-asset skill '{}' off \
+             'foo'{flag}",
+            target_key(target.path())
+        );
+        assert_stopped(&off, &reason);
+        assert_eq!(env.config_json(), config, "{force:?}");
+        assert_eq!(read(&copy), skill_md("foo", ""), "{force:?}");
+    }
+
+    // no active record keeps the files when both records go off
+    let off = set_asset(&env, &target, "skill", &["off", "foo"]);
+    assert_eq!(code(&off), 0, "{}", stderr(&off));
+    assert!(!copy.exists());
+    assert_eq!(
+        env.config_json(),
+        with_copies_off(&config, "foo", &["claude-code", "grok-build"])
+    );
+}
+
+#[test]
+fn set_asset_off_keeps_shared_files_when_the_off_of_the_linked_record_fails() {
+    let env = Env::new();
+    let (source, target) = foo_in_linked_folders(&env);
+    // `update` moves only the grok-build record, so the files are a change for claude-code
+    commit_skills(&source, &[("foo", GROK_FIELD), ("bar", "")]);
+    env.run(&["update", path_str(target.path())]);
+    let config = env.config_json();
+    let copy = skill_file(&target, ".claude", "foo");
+    assert_eq!(read(&copy), skill_md("foo", GROK_FIELD));
+
+    // no hint: without `--agent`, the claude-code record fails too
+    for agents in [&[][..], &["--agent", "grok-build"]] {
+        let off = set_asset(&env, &target, "skill", &[&["off", "foo"], agents].concat());
+        assert_eq!(code(&off), 1, "{agents:?}");
+        let errors = stderr(&off);
+        assert!(
+            errors.contains(
+                "error: grok-build skill foo: linked folder conflict: claude-code skill foo has \
+                 the same files and stays on\n"
+            ) && !errors.contains("without --agent"),
+            "{agents:?}: {errors}"
+        );
+        assert_eq!(
+            errors.contains("error: claude-code skill foo: changed file conflict"),
+            agents.is_empty(),
+            "{errors}"
+        );
+        assert_eq!(env.config_json(), config, "{agents:?}");
+        assert_eq!(read(&copy), skill_md("foo", GROK_FIELD), "{agents:?}");
+    }
+
+    let forced = set_asset(&env, &target, "skill", &["off", "foo", "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
+    assert!(!copy.exists());
+    assert_eq!(
+        env.config_json(),
+        with_copies_off(&config, "foo", &["claude-code", "grok-build"])
+    );
+}
+
+#[test]
+fn set_asset_off_keeps_shared_files_when_path_safety_refuses_the_linked_record() {
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    // only the skills folder is a link: its files are outside `.claude`
+    let [claude, grok] = [".claude", ".grok"].map(|folder| target.path().join(folder));
+    std::fs::remove_dir_all(claude.join("skills")).expect("delete claude skills");
+    link_dir(&grok.join("skills"), &claude.join("skills"));
+    let config = env.config_json();
+
+    let off = set_asset(&env, &target, "skill", &["off", "foo", "--force"]);
+    assert_eq!(code(&off), 1);
+    let errors = stderr(&off);
+    assert!(
+        errors.contains("error: claude-code skill foo: path safety")
+            && errors.contains("error: grok-build skill foo: linked folder conflict")
+            && !errors.contains("without --agent"),
+        "{errors}"
+    );
+    assert_eq!(env.config_json(), config);
+    assert_eq!(
+        read(skill_file(&target, ".grok", "foo")),
+        skill_md("foo", "")
+    );
+}
+
+#[test]
+fn set_asset_on_accepts_the_files_that_an_active_record_wrote_through_a_linked_folder() {
+    let env = Env::new();
+    let (_source, target) = foo_in_linked_folders(&env);
+    let config = env.config_json();
+    let copy = skill_file(&target, ".claude", "foo");
+
+    // both records in one run, then one run each
+    for runs in [
+        &[&[][..]][..],
+        &[&["--agent", "claude-code"], &["--agent", "grok-build"]],
+    ] {
+        let off = set_asset(&env, &target, "skill", &["off", "foo"]);
+        assert_eq!(code(&off), 0, "{}", stderr(&off));
+        for agents in runs {
+            let on = set_asset(&env, &target, "skill", &[&["on", "foo"], *agents].concat());
+            assert_eq!(code(&on), 0, "{runs:?}: {}", stderr(&on));
+        }
+        assert_eq!(env.config_json(), config, "{runs:?}");
+        assert_eq!(read(&copy), skill_md("foo", ""), "{runs:?}");
+    }
+
+    // other files at the shared location stay a conflict
+    let grok_off = with_copies_off(&config, "foo", &["grok-build"]);
+    write_config(&env, &grok_off);
+    std::fs::write(&copy, b"mine\n").expect("edit skill");
+    let on = set_asset(&env, &target, "skill", &["on", "foo"]);
+    assert_eq!(code(&on), 1);
+    assert!(
+        stderr(&on).contains("error: grok-build skill foo: untracked file conflict"),
+        "{}",
+        stderr(&on)
+    );
+    assert_eq!(env.config_json(), grok_off);
+    assert_eq!(read(&copy), b"mine\n");
+}
+
+#[test]
+fn set_asset_on_of_a_record_with_an_unknown_coding_agent_id_names_the_id() {
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let mut config = with_copies_off(&env.config_json(), "foo", &["grok-build"]);
+    let record = config["targets"][0]["records"]
+        .as_array_mut()
+        .expect("records")
+        .iter_mut()
+        .find(|record| record["coding_agent"] == "grok-build")
+        .expect("grok-build record");
+    record["coding_agent"] = "nope".into();
+    write_config(&env, &config);
+
+    let on = set_asset(&env, &target, "skill", &["on", "foo"]);
+    assert_stopped(&on, "unknown coding agent nope");
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn set_asset_with_a_pattern_that_matches_only_a_copy_outside_agent_is_an_error() {
+    // a silent success would hide that the asset in the other folder did not change
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let config = env.config_json();
+
+    let off = set_asset(
+        &env,
+        &target,
+        "skill",
+        &["off", "bar", "--agent", "grok-build"],
+    );
+    assert_stopped(&off, "bar: no skill asset matches");
+    assert_eq!(env.config_json(), config);
+    assert_eq!(
+        read(skill_file(&target, ".claude", "bar")),
+        skill_md("bar", "")
+    );
+    assert!(skill_file(&target, ".grok", "foo").is_file());
 }
