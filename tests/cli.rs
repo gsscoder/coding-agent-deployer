@@ -476,7 +476,7 @@ fn show_with_no_records_prints_the_header_and_a_message() {
 }
 
 #[test]
-fn show_prints_one_row_per_record_with_flags() {
+fn show_prints_one_sorted_row_per_record_with_flags() {
     let env = Env::new();
     let (source, commit) = source_with_assets();
     env.run_ok(&["repo", "add", "src", &source.url()]);
@@ -505,10 +505,10 @@ fn show_prints_one_row_per_record_with_flags() {
     assert_eq!(
         stdout(&shown),
         format!(
-            "claude-code\tagent\tfoo\tsrc\ton\t{short}\tchanged\n\
-             claude-code\tskill\tbar\tsrc\ton\t{short}\tmissing\n\
-             claude-code\tagent\tbad\tsrc\toff\t{short}\t\n\
-             claude-code\tagent\tlost\tgone\ton\t{short}\tunknown\n"
+            "claude-code\tagent\tbad\tsrc\toff\t{short}\t\n\
+             claude-code\tagent\tfoo\tsrc\ton\t{short}\tchanged\n\
+             claude-code\tagent\tlost\tgone\ton\t{short}\tunknown\n\
+             claude-code\tskill\tbar\tsrc\ton\t{short}\tmissing\n"
         )
     );
     assert!(

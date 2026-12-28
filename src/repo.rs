@@ -324,6 +324,15 @@ impl Layout {
         })
     }
 
+    /// Line above a group of rows, in bold
+    pub fn heading(&self, text: &str) -> String {
+        if self.color {
+            format!("\x1b[1m{text}\x1b[22m")
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// Cells padded to the column widths; the kind is cyan (agent) or orange (skill), the name is
     /// gold, the `written` action is white on dark green
     fn row(&self, cells: &[&str]) -> String {

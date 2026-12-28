@@ -322,6 +322,34 @@ fn asset_rows_have_colors_on_a_terminal() {
 
 #[test]
 #[ignore = "smoke: needs a pseudo-terminal"]
+fn show_groups_rows_under_coding_agent_headings_on_a_terminal() {
+    let env = Env::new();
+    let _source = skill_source(&env, "src", &[("foo", "")]);
+    let target = target_with(&[".claude", ".grok"]);
+    let dir = path_str(target.path());
+    let both = ["--agent", "claude-code", "--agent", "grok-build"];
+    env.run_ok(&[&["deploy", "src", dir], &both[..]].concat());
+
+    let (code, output) = run_in_terminal(&env, &["show", dir], None);
+
+    assert_eq!(code, 0, "{output:?}");
+    let position = |text: &str| {
+        output
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {output:?}"))
+    };
+    // bold: the target header also names the coding agents
+    let claude = position("\x1b[1mclaude-code");
+    let grok = position("\x1b[1mgrok-build");
+    let rows: Vec<usize> = output.match_indices("foo").map(|(at, _)| at).collect();
+    assert!(
+        matches!(rows[..], [first, second] if claude < first && first < grok && grok < second),
+        "{output:?}"
+    );
+}
+
+#[test]
+#[ignore = "smoke: needs a pseudo-terminal"]
 fn update_on_a_terminal_accepts_a_mismatch_only_when_the_write_succeeds() {
     let env = Env::new();
     // `zed` saves the config after the failed write of `foo`

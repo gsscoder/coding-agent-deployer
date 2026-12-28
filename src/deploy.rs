@@ -821,16 +821,20 @@ pub fn show(target: &Path) -> Result<ExitCode> {
     Ok(target.run(|report| show_records(&target, report)))
 }
 
+/// Prints the records sorted by coding agent, kind and name. On a terminal the coding agent is a
+/// heading above its rows, else it is the first column, so each piped row is complete
 fn show_records(target: &TargetDir, report: &mut Report) -> Result<()> {
     let config = Config::load(&state::config_path()?)?;
-    let records = target.records(&config);
+    let mut records: Vec<&Record> = target.records(&config).iter().collect();
     if records.is_empty() {
         eprintln!("no assets deployed");
         return Ok(());
     }
+    records.sort_by(|a, b| {
+        (&a.coding_agent, a.kind, &a.name).cmp(&(&b.coding_agent, b.kind, &b.name))
+    });
     let layout = Layout::on_terminal(
         vec![
-            repo::widest(records.iter().map(|record| record.coding_agent.as_str())),
             repo::KIND_WIDTH,
             repo::widest(records.iter().map(|record| record.name.as_str())),
             repo::widest(records.iter().map(|record| record.alias.as_str())),
@@ -838,8 +842,9 @@ fn show_records(target: &TargetDir, report: &mut Report) -> Result<()> {
             repo::widest(records.iter().map(|record| short(&record.commit))),
             0,
         ],
-        1,
+        0,
     );
+    let mut group = None;
     for record in records {
         let flags = match target.inspect(&config, record) {
             Ok(state) => state.flags(),
@@ -848,18 +853,29 @@ fn show_records(target: &TargetDir, report: &mut Report) -> Result<()> {
                 "unknown".to_owned()
             }
         };
-        repo::print_asset_row(
-            layout.as_ref(),
-            &[
-                &record.coding_agent,
-                &record.kind.to_string(),
-                &record.name,
-                &record.alias,
-                if record.active { "on" } else { "off" },
-                short(&record.commit),
-                &flags,
-            ],
-        )?;
+        let kind = record.kind.to_string();
+        let row = [
+            record.coding_agent.as_str(),
+            &kind,
+            &record.name,
+            &record.alias,
+            if record.active { "on" } else { "off" },
+            short(&record.commit),
+            &flags,
+        ];
+        let Some(layout) = &layout else {
+            repo::print_asset_row(None, &row)?;
+            continue;
+        };
+        let [coding_agent, cells @ ..] = &row;
+        if group != Some(*coding_agent) {
+            if group.is_some() {
+                repo::print_row(format_args!(""))?;
+            }
+            repo::print_row(format_args!("{}", layout.heading(coding_agent)))?;
+            group = Some(&record.coding_agent);
+        }
+        repo::print_asset_row(Some(layout), cells)?;
     }
     Ok(())
 }
