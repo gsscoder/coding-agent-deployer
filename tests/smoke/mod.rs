@@ -120,12 +120,9 @@ fn github_source_goes_through_the_full_lifecycle() {
     ]);
     assert_eq!(blob(&agent), "18b7a6f9");
     assert_eq!(blob(&skill), "5fc8a23d");
-    let listed = stdout(&env.run_ok(&["list", dir]));
-    assert!(listed.contains("\tagent\tbug-hunter\tsmoke\t"), "{listed}");
-    assert!(
-        listed.contains("\tskill\tcode-engineer\tsmoke\t"),
-        "{listed}"
-    );
+    let shown = stdout(&env.run_ok(&["show", dir]));
+    assert!(shown.contains("\tagent\tbug-hunter\tsmoke\t"), "{shown}");
+    assert!(shown.contains("\tskill\tcode-engineer\tsmoke\t"), "{shown}");
 
     env.run_ok(&["set-asset", "agent", dir, "off", "bug-hunter"]);
     assert!(!agent.exists());
@@ -227,9 +224,9 @@ fn interactive_set_asset_applies_the_changed_checks() {
     assert!(!is_active(&env, "foo"));
     assert_eq!(read(agent_file(&target, "baz")), asset_md("baz"));
     assert!(!agent_file(&target, "foo").exists());
-    let listed = stdout(&env.run_ok(&["list", dir]));
-    assert!(listed.contains("\tbaz\tsource\ton\t"), "{listed}");
-    assert!(listed.contains("\tfoo\tsource\toff\t"), "{listed}");
+    let shown = stdout(&env.run_ok(&["show", dir]));
+    assert!(shown.contains("\tbaz\tsource\ton\t"), "{shown}");
+    assert!(shown.contains("\tfoo\tsource\toff\t"), "{shown}");
 }
 
 #[test]

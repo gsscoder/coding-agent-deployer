@@ -64,7 +64,7 @@ enum Command {
         force: bool,
     },
     /// List the assets deployed in a target
-    List { target: PathBuf },
+    Show { target: PathBuf },
     /// Turn assets of one kind on or off (interactive without <on|off>; quote the patterns)
     SetAsset {
         kind: Kind,
@@ -197,7 +197,7 @@ fn run(command: Command) -> Result<ExitCode> {
             target,
             force,
         } => deploy::undeploy(&alias, &target, force),
-        Command::List { target } => deploy::list(&target),
+        Command::Show { target } => deploy::show(&target),
         Command::SetAsset {
             kind,
             target,

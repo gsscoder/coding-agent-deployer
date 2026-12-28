@@ -816,12 +816,12 @@ fn undeploy_records(
     Ok(())
 }
 
-pub fn list(target: &Path) -> Result<ExitCode> {
+pub fn show(target: &Path) -> Result<ExitCode> {
     let target = TargetDir::resolve(target)?;
-    Ok(target.run(|report| list_records(&target, report)))
+    Ok(target.run(|report| show_records(&target, report)))
 }
 
-fn list_records(target: &TargetDir, report: &mut Report) -> Result<()> {
+fn show_records(target: &TargetDir, report: &mut Report) -> Result<()> {
     let config = Config::load(&state::config_path()?)?;
     let records = target.records(&config);
     if records.is_empty() {

@@ -446,37 +446,37 @@ fn repo_remove_deletes_the_entry_and_cache_files() {
     assert!(names(&repos_cache).is_empty());
 }
 
-// list
+// show
 
 #[test]
-fn list_of_a_missing_target_is_refused() {
+fn show_of_a_missing_target_is_refused() {
     let env = Env::new();
     let missing = env.home.path().join("no-such-target");
-    let listed = env.run(&["list", path_str(&missing)]);
-    assert_eq!(code(&listed), 1);
+    let shown = env.run(&["show", path_str(&missing)]);
+    assert_eq!(code(&shown), 1);
     assert!(
-        stderr(&listed).contains("error: cannot resolve target"),
+        stderr(&shown).contains("error: cannot resolve target"),
         "{}",
-        stderr(&listed)
+        stderr(&shown)
     );
 }
 
 #[test]
-fn list_with_no_records_prints_the_header_and_a_message() {
+fn show_with_no_records_prints_the_header_and_a_message() {
     let env = Env::new();
     let target = tempfile::tempdir().expect("target dir");
-    let listed = env.run(&["list", path_str(target.path())]);
-    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
-    assert_eq!(stdout(&listed), "");
+    let shown = env.run(&["show", path_str(target.path())]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    assert_eq!(stdout(&shown), "");
     let header = header(target.path(), "none");
     assert_eq!(
-        stderr(&listed),
+        stderr(&shown),
         format!("{header}no assets deployed\n{}", summary(0, 0, 0))
     );
 }
 
 #[test]
-fn list_shows_one_row_per_record_with_flags() {
+fn show_prints_one_row_per_record_with_flags() {
     let env = Env::new();
     let (source, commit) = source_with_assets();
     env.run_ok(&["repo", "add", "src", &source.url()]);
@@ -499,11 +499,11 @@ fn list_shows_one_row_per_record_with_flags() {
     }]);
     write_config(&env, &config);
 
-    let listed = env.run(&["list", path_str(target.path())]);
-    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let shown = env.run(&["show", path_str(target.path())]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
     let short = &commit[..7];
     assert_eq!(
-        stdout(&listed),
+        stdout(&shown),
         format!(
             "claude-code\tagent\tfoo\tsrc\ton\t{short}\tchanged\n\
              claude-code\tskill\tbar\tsrc\ton\t{short}\tmissing\n\
@@ -512,12 +512,12 @@ fn list_shows_one_row_per_record_with_flags() {
         )
     );
     assert!(
-        stderr(&listed).contains("warning: lost: unknown alias gone\n")
-            && stderr(&listed).contains(
+        stderr(&shown).contains("warning: lost: unknown alias gone\n")
+            && stderr(&shown).contains(
                 "done: 0 written, 0 deleted, 0 updated, 0 skipped, errors: 0, warnings: 1\n"
             ),
         "{}",
-        stderr(&listed)
+        stderr(&shown)
     );
 }
 
@@ -672,11 +672,11 @@ fn deploy_writes_assets_and_records_only() {
 
     std::fs::write(claude.join("agents").join("foo.md"), b"edited\n").expect("edit agent");
     std::fs::remove_file(bar.join("refs").join("notes.md")).expect("remove skill file");
-    let listed = env.run(&["list", path_str(target.path())]);
-    assert_eq!(code(&listed), 0, "{}", stderr(&listed));
+    let shown = env.run(&["show", path_str(target.path())]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
     let short = &commit[..7];
     assert_eq!(
-        stdout(&listed),
+        stdout(&shown),
         format!(
             "claude-code\tagent\tfoo\tsrc\ton\t{short}\tchanged\n\
              claude-code\tskill\tbar\tsrc\ton\t{short}\tmissing\n"
@@ -1860,16 +1860,16 @@ fn target_commands_print_header_first_rows_on_stdout_and_summary_last() {
     // skipped assets have no row
     assert_eq!(stdout(&env.run(&["deploy", "src", dir])), "");
 
-    let listed = env.run(&["list", dir]);
+    let shown = env.run(&["show", dir]);
     let short = &commit[..7];
     assert_eq!(
-        stdout(&listed),
+        stdout(&shown),
         format!(
             "claude-code\tagent\tfoo\tsrc\ton\t{short}\t\n\
              claude-code\tskill\tbar\tsrc\ton\t{short}\t\n"
         )
     );
-    assert_eq!(stderr(&listed), format!("{header}{}", summary(0, 0, 0)));
+    assert_eq!(stderr(&shown), format!("{header}{}", summary(0, 0, 0)));
 
     let off = env.run(&["set-asset", "agent", dir, "off", "foo"]);
     assert_eq!(stdout(&off), "");
@@ -2031,12 +2031,12 @@ fn target_that_is_a_file_is_refused() {
     let file = dir.path().join("file.txt");
     std::fs::write(&file, b"x").expect("write file");
 
-    let listed = env.run(&["list", path_str(&file)]);
-    assert_eq!(code(&listed), 1);
+    let shown = env.run(&["show", path_str(&file)]);
+    assert_eq!(code(&shown), 1);
     assert!(
-        stderr(&listed).contains("is not a directory"),
+        stderr(&shown).contains("is not a directory"),
         "{}",
-        stderr(&listed)
+        stderr(&shown)
     );
 }
 
@@ -2325,7 +2325,7 @@ fn rows_to_a_closed_stdout_pipe_are_dropped_without_a_panic() {
     for args in [
         vec!["repo", "list"],
         vec!["repo", "show", "src"],
-        vec!["list", path_str(target.path())],
+        vec!["show", path_str(target.path())],
     ] {
         let output = env.run_with_closed_stdout(&args);
         assert_eq!(code(&output), 0, "{args:?}: {}", stderr(&output));
@@ -4341,7 +4341,7 @@ fn the_home_directory_is_refused_by_every_target_command_with_and_without_force(
     let (home, dir) = (path_str(home), path_str(target.path()));
 
     for args in [
-        vec!["list", home],
+        vec!["show", home],
         vec!["undeploy", "src", home],
         vec!["undeploy", "src", home, "--force"],
         vec!["update", home],
@@ -4364,7 +4364,7 @@ fn the_home_directory_is_refused_by_every_target_command_with_and_without_force(
         names(&target.path().join(".claude").join("agents")),
         ["foo.md"]
     );
-    env.run_ok(&["list", dir]);
+    env.run_ok(&["show", dir]);
 }
 
 #[cfg(unix)]
