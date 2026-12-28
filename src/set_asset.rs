@@ -1,23 +1,37 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use dialoguer::console::Term;
 
 use crate::Switch;
 use crate::asset_files::FileState;
 use crate::pattern::matches_pattern;
 use crate::report::{Report, error_line};
-use crate::state::{self, Config, Kind, Record};
+use crate::state::{self, Config, Kind, Record, quote};
 use crate::target::{self, TargetDir};
 
-/// Record index in the records of the target, and the state to set
-type Action = (usize, Switch);
+/// Record index in the records of the target, and the state to set (true = on)
+type Action = (usize, bool);
+
+/// The records that one run can change
+pub struct Selection<'a> {
+    pub kind: Kind,
+    /// Ids of the coding agents; empty = all
+    pub agents: &'a [String],
+}
+
+impl Selection<'_> {
+    fn includes(&self, record: &Record) -> bool {
+        record.kind == self.kind
+            && (self.agents.is_empty() || self.agents.contains(&record.coding_agent))
+    }
+}
 
 pub fn run(
-    kind: Kind,
+    selection: &Selection,
     target: &Path,
     state: Option<Switch>,
     patterns: &[String],
@@ -34,12 +48,12 @@ pub fn run(
         return Ok(ExitCode::from(2));
     }
     let target = TargetDir::resolve(target)?;
-    Ok(target.run(|report| set_states(kind, &target, state, patterns, force, report)))
+    Ok(target.run(|report| set_states(selection, &target, state, patterns, force, report)))
 }
 
 /// Body of `run` after the header; `state`: `None` = interactive mode
 fn set_states(
-    kind: Kind,
+    selection: &Selection,
     target: &TargetDir,
     state: Option<Switch>,
     patterns: &[String],
@@ -49,58 +63,56 @@ fn set_states(
     let config_path = state::config_path()?;
     let mut config = Config::load(&config_path)?;
     let records = target.records(&config);
-    if !records.iter().any(|record| record.kind == kind) {
+    let kind = selection.kind;
+    let deployed: BTreeSet<&str> = records
+        .iter()
+        .filter(|record| record.kind == kind)
+        .map(|record| record.coding_agent.as_str())
+        .collect();
+    if deployed.is_empty() {
         eprintln!("no {kind} assets deployed");
         return Ok(());
     }
+    for id in selection.agents {
+        if !deployed.contains(id.as_str()) {
+            bail!("no {kind} assets deployed for {id}");
+        }
+    }
     let actions = match state {
-        Some(switch) => script_plan(records, kind, switch, patterns, report),
+        Some(switch) => script_plan(records, selection, switch, patterns, report),
         None => {
-            let rows = rows(records, kind);
-            match pick(target, &config, kind, &rows, report)? {
-                Some(checks) => {
-                    let rows: Vec<_> = rows.into_values().collect();
-                    interactive_plan(&rows, &checks)
-                }
-                None => {
-                    eprintln!("cancelled");
-                    return Ok(());
-                }
-            }
+            let id = single_agent(records, selection)?;
+            let rows = rows(records, selection);
+            let title = format!("{kind} assets of {id}");
+            let Some(checks) = pick(target, &config, &title, &rows, report)? else {
+                eprintln!("cancelled");
+                return Ok(());
+            };
+            interactive_plan(&rows, &checks)
         }
     };
-    let writes_without_folder = actions.iter().any(|&(index, switch)| {
+    // before any change of the config or the target
+    for &(index, on) in &actions {
         let record = &records[index];
-        matches!(switch, Switch::On)
-            && !record.active
-            && !target.has_coding_agent(&record.coding_agent)
-    });
-    if writes_without_folder {
-        return Err(target.missing_folder_error());
+        if on && !record.active {
+            target.require_coding_agent(&record.coding_agent)?;
+        }
     }
-    for (index, switch) in actions {
+    let mut refused = refused_offs(target, &config, &actions, force);
+    for (index, on) in actions {
         let record = &target.records(&config)[index];
         let subject = target::subject(record);
-        let on = matches!(switch, Switch::On);
         if record.active == on {
             eprintln!("{subject}: already {}", if on { "on" } else { "off" });
             report.skipped();
             continue;
         }
-        // true when files were deleted
-        let deleted = if on {
-            target
-                .check_untracked(record, force)
-                .and_then(|()| {
-                    target.materialize(record, &target::source(&config, &record.alias)?.url)
-                })
-                .map(|()| false)
-        } else {
-            target
-                .check_unchanged(&config, record, force)
-                .and_then(|()| target.dematerialize(record))
+        let switched = match refused.remove(&index) {
+            Some(e) => Err(e),
+            None if on => turn_on(target, &config, record, force).map(|()| false),
+            None => target.dematerialize(record),
         };
-        let deleted = match deleted {
+        let deleted = match switched {
             Ok(deleted) => deleted,
             Err(e) => {
                 report.error(&subject, e);
@@ -121,150 +133,292 @@ fn set_states(
     Ok(())
 }
 
-/// Script mode: each record of `kind` whose name matches a pattern; a pattern that matches no
-/// record of `kind` is a counted error
+/// Error of each `off` in `actions` that must not run, by record index: its own checks fail, or a
+/// linked folder shares its files with an active record that stays on. All are found before the
+/// first delete, because one delete removes the files of both records
+fn refused_offs(
+    target: &TargetDir,
+    config: &Config,
+    actions: &[Action],
+    force: bool,
+) -> BTreeMap<usize, anyhow::Error> {
+    let records = target.records(config);
+    let mut refused = BTreeMap::new();
+    let mut passed = BTreeSet::new();
+    for &(index, on) in actions {
+        if on || !records[index].active {
+            continue;
+        }
+        match target.check_off(config, &records[index], force) {
+            Ok(()) => {
+                passed.insert(index);
+            }
+            Err(e) => {
+                refused.insert(index, e);
+            }
+        }
+    }
+    // no `force`: the files belong to a record that stays on
+    let kept: BTreeMap<PathBuf, &Record> = records
+        .iter()
+        .enumerate()
+        .filter(|(index, record)| record.active && !passed.contains(index))
+        .filter_map(|(_, record)| Some((target.resolved_location(record)?, record)))
+        .collect();
+    for index in passed {
+        let record = &records[index];
+        if let Some(owner) = target
+            .resolved_location(record)
+            .and_then(|location| kept.get(&location))
+        {
+            let conflict = linked_folder_conflict(target, config, record, owner, force);
+            refused.insert(index, anyhow!(conflict));
+        }
+    }
+    refused
+}
+
+/// Error of `off` for `record`, whose files `owner` keeps; names the command that turns off both
+/// only when that command can turn off `owner`
+fn linked_folder_conflict(
+    target: &TargetDir,
+    config: &Config,
+    record: &Record,
+    owner: &Record,
+    force: bool,
+) -> String {
+    let mut message = format!(
+        "linked folder conflict: {} has the same files and stays on",
+        target::subject(owner)
+    );
+    if owner.name == record.name && target.check_off(config, owner, force).is_ok() {
+        let command = format!(
+            "cadep set-asset {} {} off {}{}",
+            record.kind,
+            quote(&target.key),
+            quote(&record.name),
+            if force { " --force" } else { "" }
+        );
+        message.push_str(&format!(
+            "\n  without --agent, both go off: {}",
+            state::sample(&command)
+        ));
+    }
+    message
+}
+
+/// Writes the files of `record`; without `force`, files at its location are an untracked file
+/// conflict, unless an active record wrote them through a linked folder
+fn turn_on(target: &TargetDir, config: &Config, record: &Record, force: bool) -> Result<()> {
+    if !force && !holds_linked_copy(target, config, record)? {
+        target.check_untracked(record, force)?;
+    }
+    target.materialize(record, &target::source(config, &record.alias)?.url)
+}
+
+/// True when an active record shares the location of inactive `record` through a linked folder,
+/// and the files there are those that `record` writes
+fn holds_linked_copy(target: &TargetDir, config: &Config, record: &Record) -> Result<bool> {
+    let location = target.resolved_location(record);
+    let shared = location.is_some()
+        && target
+            .records(config)
+            .iter()
+            .any(|other| other.active && target.resolved_location(other) == location);
+    let url = &target::source(config, &record.alias)?.url;
+    Ok(shared && target.compare_files(record, url)? == FileState::default())
+}
+
+/// Script mode: each selected record whose name matches a pattern; a pattern that matches no
+/// selected record is a counted error
 fn script_plan(
     records: &[Record],
-    kind: Kind,
+    selection: &Selection,
     switch: Switch,
     patterns: &[String],
     report: &mut Report,
 ) -> Vec<Action> {
+    let on = matches!(switch, Switch::On);
     let matches = |record: &Record, pattern: &str| {
-        record.kind == kind && matches_pattern(pattern, &record.name)
+        selection.includes(record) && matches_pattern(pattern, &record.name)
     };
     for pattern in patterns {
         if !records.iter().any(|record| matches(record, pattern)) {
-            report.error(pattern, format!("no {kind} asset matches"));
+            report.error(pattern, format!("no {} asset matches", selection.kind));
         }
     }
     records
         .iter()
         .enumerate()
         .filter(|(_, record)| patterns.iter().any(|pattern| matches(record, pattern)))
-        .map(|(index, _)| (index, switch))
+        .map(|(index, _)| (index, on))
         .collect()
 }
 
-/// Records of `kind` grouped by name: (record index, active) per record
-fn rows(records: &[Record], kind: Kind) -> BTreeMap<&str, Vec<(usize, bool)>> {
-    let mut rows: BTreeMap<&str, Vec<(usize, bool)>> = BTreeMap::new();
-    for (index, record) in records.iter().enumerate() {
-        if record.kind == kind {
-            rows.entry(&record.name)
-                .or_default()
-                .push((index, record.active));
-        }
+/// The only coding agent of the selected records; more than one is an error, because the
+/// interactive list shows one coding agent
+fn single_agent<'r>(records: &'r [Record], selection: &Selection) -> Result<&'r str> {
+    let ids: BTreeSet<&str> = records
+        .iter()
+        .filter(|record| selection.includes(record))
+        .map(|record| record.coding_agent.as_str())
+        .collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
+    if let [id] = ids[..] {
+        return Ok(id);
     }
+    bail!(
+        "{} assets are deployed for {}\n  select one with {}",
+        selection.kind,
+        ids.join(", "),
+        state::sample("--agent <id>")
+    );
+}
+
+/// Selected records, sorted by name: (record index, active)
+fn rows(records: &[Record], selection: &Selection) -> Vec<(usize, bool)> {
+    let mut rows: Vec<(usize, bool)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| selection.includes(record))
+        .map(|(index, record)| (index, record.active))
+        .collect();
+    rows.sort_by_key(|&(index, _)| records[index].name.as_str());
     rows
 }
 
-/// Shows the multi-select list, one row per name; returns the check of each row, `None` when
-/// the user cancels; a record that cannot be checked gets flag `unknown` and a warning
+/// Shows the multi-select list under `title`, one row per record; returns the check of each row,
+/// `None` when the user cancels; a record that cannot be checked gets flag `unknown` and a warning
 fn pick(
     target: &TargetDir,
     config: &Config,
-    kind: Kind,
-    rows: &BTreeMap<&str, Vec<(usize, bool)>>,
+    title: &str,
+    rows: &[(usize, bool)],
     report: &mut Report,
 ) -> Result<Option<Vec<bool>>> {
     let records = target.records(config);
     let mut labels = Vec::new();
-    let mut initial = Vec::new();
-    for (name, entries) in rows {
-        let aliases: BTreeSet<&str> = entries
-            .iter()
-            .map(|&(index, _)| records[index].alias.as_str())
-            .collect();
-        let mut state = FileState::default();
-        let mut unknown = false;
-        for record in entries.iter().map(|&(index, _)| &records[index]) {
-            match target.inspect(config, record) {
-                Ok(found) => {
-                    state.changed |= found.changed;
-                    state.missing |= found.missing;
-                }
-                Err(e) => {
-                    report.warning(name, e);
-                    unknown = true;
-                }
+    for &(index, _) in rows {
+        let record = &records[index];
+        let flags = match target.inspect(config, record) {
+            Ok(state) => state.flags(),
+            Err(e) => {
+                report.warning(&record.name, e);
+                "unknown".to_owned()
             }
-        }
-        let flags = if unknown {
-            "unknown".to_owned()
-        } else {
-            state.flags()
         };
-        let aliases: Vec<&str> = aliases.into_iter().collect();
-        labels.push(format!("{name}  {}  {flags}", aliases.join(",")));
-        initial.push(entries.iter().all(|&(_, active)| active));
+        labels.push(format!("{}  {}  {flags}", record.name, record.alias));
     }
+    let initial: Vec<bool> = rows.iter().map(|&(_, active)| active).collect();
     let selected = dialoguer::MultiSelect::new()
         .with_prompt(format!(
-            "{kind} assets (space: check, enter: confirm, esc: cancel)"
+            "{title} (space: check, enter: confirm, esc: cancel)"
         ))
         .items(&labels)
         .defaults(&initial)
         .interact_on_opt(&Term::stdout())?;
-    Ok(selected.map(|selected| {
-        let mut checks = vec![false; labels.len()];
-        for index in selected {
-            checks[index] = true;
-        }
-        checks
-    }))
+    Ok(selected.map(|selected| (0..rows.len()).map(|row| selected.contains(&row)).collect()))
 }
 
-/// Spec "Interactive mode" confirm: `rows` = (record index, active) of the records of each
-/// name; `checks` = check of each row; a row whose check differs from its initial check (all
-/// records active) sets that state on each of its records that has the other state
-fn interactive_plan(rows: &[Vec<(usize, bool)>], checks: &[bool]) -> Vec<Action> {
-    let mut actions = Vec::new();
-    for (entries, &checked) in rows.iter().zip(checks) {
-        if checked == entries.iter().all(|&(_, active)| active) {
-            continue;
-        }
-        let switch = if checked { Switch::On } else { Switch::Off };
-        actions.extend(
-            entries
-                .iter()
-                .filter(|&&(_, active)| active != checked)
-                .map(|&(index, _)| (index, switch)),
-        );
-    }
-    actions
+/// Spec "Interactive mode" confirm: `rows` = (record index, active); `checks` = check of each
+/// row; a record whose check differs from its state gets the state of the check
+fn interactive_plan(rows: &[(usize, bool)], checks: &[bool]) -> Vec<Action> {
+    rows.iter()
+        .zip(checks)
+        .filter(|&(&(_, active), &checked)| active != checked)
+        .map(|(&(index, _), &checked)| (index, checked))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Actions as (record index, on)
-    fn plan(rows: &[Vec<(usize, bool)>], checks: &[bool]) -> Vec<(usize, bool)> {
-        interactive_plan(rows, checks)
-            .into_iter()
-            .map(|(index, switch)| (index, matches!(switch, Switch::On)))
-            .collect()
+    fn record(coding_agent: &str, kind: Kind, name: &str) -> Record {
+        Record {
+            coding_agent: coding_agent.to_owned(),
+            kind,
+            name: name.to_owned(),
+            alias: "source".to_owned(),
+            path: name.to_owned(),
+            commit: "3f2a9c1".to_owned(),
+            active: true,
+            mismatch: false,
+        }
+    }
+
+    /// Result of `single_agent` for the skills of `agents`, with the error as text
+    fn single_skill_agent(records: &[Record], agents: &[&str]) -> Result<String, String> {
+        let agents: Vec<String> = agents.iter().map(|id| (*id).to_owned()).collect();
+        let selection = Selection {
+            kind: Kind::Skill,
+            agents: &agents,
+        };
+        single_agent(records, &selection)
+            .map(str::to_owned)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn single_agent_is_the_only_coding_agent_of_the_kind() {
+        // the coding agent of another kind does not count
+        let records = [
+            record("grok-build", Kind::Skill, "bar"),
+            record("claude-code", Kind::Agent, "foo"),
+            record("grok-build", Kind::Skill, "foo"),
+        ];
+        assert_eq!(
+            single_skill_agent(&records, &[]),
+            Ok("grok-build".to_owned())
+        );
+    }
+
+    #[test]
+    fn single_agent_fails_for_two_coding_agents_unless_one_is_selected() {
+        let records = [
+            record("grok-build", Kind::Skill, "foo"),
+            record("claude-code", Kind::Skill, "bar"),
+        ];
+        let ambiguous = Err(format!(
+            "skill assets are deployed for claude-code, grok-build\n  select one with {}",
+            state::sample("--agent <id>")
+        ));
+        assert_eq!(single_skill_agent(&records, &[]), ambiguous);
+        assert_eq!(
+            single_skill_agent(&records, &["grok-build", "claude-code"]),
+            ambiguous
+        );
+        for id in ["claude-code", "grok-build"] {
+            assert_eq!(single_skill_agent(&records, &[id]), Ok(id.to_owned()));
+        }
+    }
+
+    #[test]
+    fn rows_are_the_selected_records_sorted_by_name() {
+        let mut records = [
+            record("grok-build", Kind::Skill, "foo"),
+            record("claude-code", Kind::Skill, "bar"),
+            record("grok-build", Kind::Agent, "baz"),
+            record("grok-build", Kind::Skill, "bar"),
+        ];
+        records[3].active = false;
+        let agents = ["grok-build".to_owned()];
+        let selection = Selection {
+            kind: Kind::Skill,
+            agents: &agents,
+        };
+        assert_eq!(rows(&records, &selection), [(3, false), (0, true)]);
     }
 
     #[test]
     fn interactive_plan_acts_only_on_rows_whose_check_changed() {
-        let rows = [
-            vec![(0, true), (3, true)],
-            vec![(1, false)],
-            vec![(2, true), (4, false)],
-        ];
-        // initial checks: on, off, off (mixed row)
-        assert_eq!(plan(&rows, &[true, false, false]), []);
-        assert_eq!(plan(&rows, &[true, true, false]), [(1, true)]);
+        let rows = [(2, true), (0, false), (1, true)];
+        assert_eq!(interactive_plan(&rows, &[true, false, true]), []);
+        assert_eq!(interactive_plan(&rows, &[true, true, true]), [(0, true)]);
+        assert_eq!(interactive_plan(&rows, &[false, false, true]), [(2, false)]);
         assert_eq!(
-            plan(&rows, &[false, false, false]),
-            [(0, false), (3, false)]
-        );
-        assert_eq!(plan(&rows, &[true, false, true]), [(4, true)]);
-        assert_eq!(
-            plan(&rows, &[false, true, true]),
-            [(0, false), (3, false), (1, true), (4, true)]
+            interactive_plan(&rows, &[false, true, false]),
+            [(2, false), (0, true), (1, false)]
         );
     }
 }

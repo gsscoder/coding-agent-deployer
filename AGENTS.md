@@ -11,21 +11,22 @@ Runtime dependency: `git` CLI on `PATH`; no HTTP, TLS, archive or YAML crates.
 Coding agents: Claude Code (`claude-code`) and Grok Build (`grok-build`). Platforms: Windows and Linux.
 
 ## Layers
-- Config — central `cadep.json` at user level: sources in `repos[]` (alias, URL, ref, commit; CLI `repo`) and targets with their records
-- Source access — bare repo cache per source; fetch, list and read blobs only through the `git` CLI
-- Discovery — finds skills and agent candidates in one commit, validates frontmatter, tags assets per coding agent; result in the scan cache
-- Coding agent profiles — static table: coding agent folder, agent and skill locations, agent check, reload hint
-- Target operations — deploy, undeploy, list, set-asset, update; change detection, path safety, atomic writes
-- CLI — `clap` commands, header, output rows, summary and exit codes
+- Config — registered sources, targets and their records, at user level
+- Source access — local cache per source, read only through the `git` CLI
+- Discovery — finds, validates and classifies the assets of a source
+- Coding agent profiles — everything that is specific to one coding agent
+- Target core — safe file access in a target, change detection, conflicts, report
+- Commands — the logic of each `cadep` command
+- CLI — arguments and dispatch
 
 ## Architecture
 `cadep` runs as one synchronous process; `git` does all network access and authentication:
-- Register — `repo add` creates the source cache, fetches and scans; on failure the config does not change
-- Fetch — `update` and `deploy` fetch their sources and move `repos[].commit`; a failed fetch is an error, with no fallback to the old commit; records already deployed move only with `update`
-- Deploy — writes each asset at the fetched commit into the one present coding agent folder that accepts it (skills: frontmatter fields; agents: agent check); no match or more than one stops before any write; `--agent` selects the folders and accepts a mismatch; one record per asset and coding agent
-- Toggle — `set-asset` turns records on (write files) or off (delete files); script mode with patterns or interactive multi-select
-- Conflicts — changed files and untracked files block an operation unless `--force`; path safety, home refusal and a missing coding agent folder are never overridden
-- State — metadata is central, never in the target; `cadep` never changes git state of a target; JSON writes are temp file + rename; config saved after each asset operation
+- Register — `repo add` caches a source, scans it and adds it to the config
+- Fetch — `deploy` and `update` always fetch their sources at the registered ref; deployed assets move to a new commit only with `update`
+- Deploy — writes each asset into the coding agent folder that accepts it; an undecided choice stops the command, `--agent` decides; one record per asset and coding agent
+- Toggle — `set-asset` turns records on (write files) or off (delete files), by pattern or interactively, for all or selected coding agents
+- Conflicts — user changes and untracked files are never lost without `--force`; safety checks have no override
+- State — metadata is central, never in the target; `cadep` never changes git state of a target
 - Exit codes — `0` no errors, `1` at least one error, `2` usage error
 
 ## Maturity
@@ -61,7 +62,7 @@ Applies to AI-targeted text: subagent prompts, skills, `memory-bank/` and this f
 - `tests/run-tests-wsl.ps1` runs the tests on Linux (WSL) from Windows
 
 ## Operational Rules
-- NEVER touch files in `.agent-files/`: do not read, search or edit them; `rg` skips them through `.ignore`, other tools need an explicit exclusion (`grep -r --exclude-dir=.agent-files --exclude-dir=target`, `git grep -- ':!.agent-files'`)
+- NEVER touch files in `.agent-files/`: do not read, search or edit them; ignore them fully: do not mention them, report them as outdated, or ask about updates to them; exclude them from `grep -r` (`--exclude-dir=.agent-files`) and `git grep` (`-- ':!.agent-files'`)
 - Always load a skill that matches the task, whatever its size
 - For complex requests, start by reading file `memory-bank/architecture.md` before analyzing any code
 - Read files in `memory-bank` only when required by the current task; scan filenames first and read file contents only if they are relevant to the task

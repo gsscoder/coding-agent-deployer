@@ -250,6 +250,66 @@ fn interactive_set_asset_changes_nothing_on_esc() {
 
 #[test]
 #[ignore = "smoke: needs a pseudo-terminal"]
+fn interactive_set_asset_of_two_coding_agents_is_an_error_without_a_list() {
+    // one check per name cannot show two copies with different states
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let dir = path_str(target.path());
+    let config = env.config_json();
+
+    for agents in [
+        &[][..],
+        &["--agent", "claude-code", "--agent", "grok-build"],
+    ] {
+        let args = [&["set-asset", "skill", dir], agents].concat();
+        let (code, output) = run_in_terminal(&env, &args, None);
+
+        assert_eq!(code, 1, "{output:?}");
+        assert!(
+            output.contains("skill assets are deployed for claude-code, grok-build")
+                && output.contains("--agent <id>")
+                && !output.contains("esc: cancel"),
+            "{output:?}"
+        );
+        assert_eq!(env.config_json(), config);
+        for folder in [".claude", ".grok"] {
+            assert!(skill_file(&target, folder, "foo").is_file(), "{folder}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "smoke: needs a pseudo-terminal"]
+fn interactive_set_asset_with_agent_changes_only_the_copy_of_that_coding_agent() {
+    let env = Env::new();
+    let (_source, target) = foo_in_both_folders(&env);
+    let config = env.config_json();
+    let args = [
+        "set-asset",
+        "skill",
+        path_str(target.path()),
+        "--agent",
+        "grok-build",
+    ];
+
+    // the only row is `foo`: uncheck it, confirm
+    let (code, output) = run_in_terminal(&env, &args, Some(" \r"));
+
+    assert_eq!(code, 0, "{output:?}");
+    assert!(output.contains("skill assets of grok-build"), "{output:?}");
+    assert_eq!(
+        env.config_json(),
+        with_copies_off(&config, "foo", &["grok-build"])
+    );
+    assert!(!skill_file(&target, ".grok", "foo").exists());
+    assert_eq!(
+        read(skill_file(&target, ".claude", "foo")),
+        skill_md("foo", "")
+    );
+}
+
+#[test]
+#[ignore = "smoke: needs a pseudo-terminal"]
 fn asset_rows_have_colors_on_a_terminal() {
     // a pipe gets plain rows, so only a terminal run can show the colors
     let env = Env::new();

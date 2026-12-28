@@ -132,8 +132,8 @@ cadep undeploy cc-agents .
 | `cadep deploy <source> <target> [[<kind>:][<folder>/...]<name>...] [--agent <id>]... [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets that match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. A folder part limits a pattern to source folders (see "Folder patterns"). `--agent` selects the coding agent (`claude-code` or `grok-build`) and can occur more than once (see "Skill classes"). `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias. Skipped assets and errors get no row |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
 | `cadep list <target>` | List the tracked assets: coding agent, kind, name, alias, `on`/`off`, commit, flags `changed`, `missing`, or `unknown` when `cadep` cannot check the files (with a warning) |
-| `cadep set-asset <kind> <target> [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list |
-| `cadep set-asset <kind> <target> <on\|off> <pattern>... [--force]` | Turn on or off the assets of one kind whose names match the patterns |
+| `cadep set-asset <kind> <target> [--agent <id>]... [--force]` | Pick the assets of one kind (`agent` or `skill`) in an interactive list. The list shows one coding agent: `--agent` is necessary only when more than one has assets of the kind (see "Interactive mode") |
+| `cadep set-asset <kind> <target> <on\|off> <pattern>... [--agent <id>]... [--force]` | Turn on or off the assets of one kind whose names match the patterns. Without `--agent`, it changes the copies of all coding agents. `--agent` limits the change to one coding agent and can occur more than once. It is an error when one of the selected coding agents has no assets of the kind |
 | `cadep update <target> [--force] [--allow-mismatch]` | Fetch each source that has tracked assets in the target, once per run, and move those assets to the fetched commit. Prints one row per source (the alias with the old and new short commit, or `up to date`), then one row per changed asset (`written`, `repinned`, `removed`, `restored`, or `overwritten`). `update` also checks the files of each asset that is on and whose commit did not move: it writes missing files again (`restored`). When you changed files, also when others are missing, it prints a warning and skips the asset; the exit code stays 0. With `--force`, it writes the asset again (`overwritten`). Assets that are off, or whose coding agent folder is deleted, are not checked. When the commit of an asset that is on moved and its coding agent folder is deleted, `update` prints a warning, does not change that asset, and continues with the others. When the commit of an asset that is on moved, or the asset is gone, and you changed its files, it is an error (exit code 1) unless you use `--force`. When the new version of a skill has fields that its coding agent does not accept, it is an error unless you use `--allow-mismatch` (see "Skill classes"). When the fetch of a source fails, each of its assets is an error and the other sources continue. Assets that are gone from the source, or invalid in it, are removed, with a warning. New assets in the source are reported, not added. When your first `deploy` of the source into the project used patterns, only new assets that match the patterns of your deploys are reported (see "Patterns") |
 
 `--force` overrides only two conflicts:
@@ -168,7 +168,13 @@ cadep set-asset agent . off 'test-*' 'task-?'
 cadep deploy <source> . 'agent:*' 'skill:review-*'
 ```
 
-`set-asset` does not take the prefix; it has the `<kind>` argument. It also takes no folder part: its patterns match names only.
+`set-asset` does not take the prefix; it has the `<kind>` argument. It also takes no folder part: its patterns match names only. When a project has an asset in both `.claude` and `.grok`, a pattern matches both copies. Use `--agent` to change only one:
+
+```
+cadep set-asset skill . off 'review' --agent grok-build    # the .claude copy does not change
+```
+
+When one folder is a link to the other, both have the same files. `off` with `--agent` is then an error, also with `--force`, if the asset stays on for the other coding agent. Without `--agent`, `off` applies to both.
 
 ### Folder patterns
 
@@ -208,9 +214,10 @@ A folder part does not solve duplicate names: two assets of the same kind with t
 
 ## Interactive mode
 
-`cadep set-asset <kind> <target>` without `on` or `off` shows a list with one row per asset name. Each row shows the name, the alias, and the flags `changed`, `missing`, or `unknown`.
+`cadep set-asset <kind> <target>` without `on` or `off` shows a list of the assets of one coding agent, with one row per asset. Each row shows the name, the alias, and the flags `changed`, `missing`, or `unknown`.
 
-- A checked row is on. A row starts checked when all its copies are on
+- When more than one coding agent has assets of the kind, select one with `--agent <id>`. Without it, `cadep` stops with an error that names them, and changes nothing
+- A checked row is on
 - Space checks or unchecks a row. Enter confirms. Esc or `q` cancels without changes
 - `cadep` changes only the rows that you changed
 

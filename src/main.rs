@@ -46,11 +46,7 @@ enum Command {
         patterns: Vec<String>,
         /// Deploy to this coding agent only, also a skill with fields that it does not accept (can
         /// occur more than once)
-        #[arg(
-            long = "agent",
-            value_name = "ID",
-            value_parser = PossibleValuesParser::new(agents::PROFILES.iter().map(|profile| profile.id))
-        )]
+        #[arg(long = "agent", value_name = "ID", value_parser = agent_id_parser())]
         agents: Vec<String>,
         /// Override changed-file and untracked-file conflicts
         #[arg(long)]
@@ -76,6 +72,10 @@ enum Command {
         #[arg(requires = "patterns")]
         state: Option<Switch>,
         patterns: Vec<String>,
+        /// Change only the assets of this coding agent (can occur more than once); interactive mode
+        /// needs it when more than one coding agent has assets of the kind
+        #[arg(long = "agent", value_name = "ID", value_parser = agent_id_parser())]
+        agents: Vec<String>,
         /// Override changed-file and untracked-file conflicts
         #[arg(long)]
         force: bool,
@@ -119,6 +119,11 @@ enum RepoCommand {
 pub enum Switch {
     On,
     Off,
+}
+
+/// Accepts the ids of the supported coding agents
+fn agent_id_parser() -> PossibleValuesParser {
+    PossibleValuesParser::new(agents::PROFILES.iter().map(|profile| profile.id))
 }
 
 fn parse_ref(git_ref: &str) -> Result<String, String> {
@@ -198,8 +203,15 @@ fn run(command: Command) -> Result<ExitCode> {
             target,
             state,
             patterns,
+            agents,
             force,
-        } => set_asset::run(kind, &target, state, &patterns, force),
+        } => {
+            let selection = set_asset::Selection {
+                kind,
+                agents: &agents,
+            };
+            set_asset::run(&selection, &target, state, &patterns, force)
+        }
         Command::Update {
             target,
             force,

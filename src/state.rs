@@ -250,6 +250,12 @@ pub fn sample(text: &str) -> String {
     }
 }
 
+/// `text` as one argument for bash and PowerShell
+pub fn quote(text: &str) -> String {
+    let mark = if text.contains('\'') { '"' } else { '\'' };
+    format!("{mark}{text}{mark}")
+}
+
 fn repos_cache_dir() -> Result<PathBuf> {
     let dir = std::env::var_os("CADEP_CACHE_DIR")
         .map(PathBuf::from)
@@ -540,5 +546,11 @@ mod tests {
             );
             assert_eq!(actual, (deployable, mismatch), "{asset:?}");
         }
+    }
+
+    #[test]
+    fn quote_uses_double_quotes_only_for_a_single_quote() {
+        assert_eq!(quote("review-*"), "'review-*'");
+        assert_eq!(quote("team's/*"), "\"team's/*\"");
     }
 }
