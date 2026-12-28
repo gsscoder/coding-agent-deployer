@@ -42,14 +42,6 @@ The development documents are in the `memory-bank/`: architecture and specific f
 - Quality: production-grade — every line will be reviewed
 - Markdown: compact, no linting compliance, formatting identical to this file
 
-## Generated Prompts
-Applies to AI-targeted text: subagent prompts, skills, `memory-bank/` and this file
-- Lowercase sentence starts; capitals aren't required at the beginning of a sentence or after a period
-- Drop the trailing period when a line break already ends the sentence
-- Keep blank lines only where they carry meaning (separating distinct blocks); no filler blank lines
-- Favor the tightest clear phrasing; cut redundancy
-- Leave already-tight prose alone — don't rewrite what already meets these points
-
 ## Rust Code Standards
 - Avoid `.unwrap()`, `.expect()` and panics outside tests; return `Result`/`Option`, propagate errors with `?`, and add context with `anyhow`
 - Never use `unsafe` unless strictly necessary; isolate it, document its safety invariants, and justify why safe Rust is insufficient
