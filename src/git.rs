@@ -180,6 +180,19 @@ pub fn ensure_commit(cache: &Path, url: &str, commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// Fetches `commit` of the cache at `from` into `cache`; not `ensure_commit`, which reads a path
+/// as a folder source
+pub fn copy_commit(from: &Path, cache: &Path, commit: &str) -> Result<()> {
+    // absolute: git resolves a relative path from `cache`
+    let from =
+        path::absolute(from).with_context(|| format!("cannot resolve {}", from.display()))?;
+    let from = from
+        .to_str()
+        .with_context(|| format!("path is not UTF-8: {}", from.display()))?;
+    git(cache, &["fetch", "--depth", "1", "--", from, commit])?;
+    Ok(())
+}
+
 /// True when the snapshot of folder `url` is `commit`; the folder is walked only the first time
 /// per cache in this process, a failed snapshot is not kept
 fn resnapshot_matches(cache: &Path, url: &str, commit: &str) -> Result<bool> {
@@ -385,7 +398,7 @@ fn git_with(cache: &Path, args: &[&str], setup: impl FnOnce(&mut Command)) -> Re
         bail!(
             "git {} failed: {}",
             command_text(args),
-            String::from_utf8_lossy(&output.stderr).trim()
+            redact_words(String::from_utf8_lossy(&output.stderr).trim())
         );
     }
     Ok(output.stdout)
@@ -397,6 +410,13 @@ fn command_text(args: &[&str]) -> String {
         .map(|arg| redact(arg))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `text` without the credentials of the URLs in it: git can repeat a URL in its messages
+fn redact_words(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(redact)
+        .collect()
 }
 
 /// Object name that git prints, without the line end
