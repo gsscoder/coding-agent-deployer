@@ -302,10 +302,6 @@ pub fn set_url(alias: &str, url: &str) -> Result<ExitCode> {
         short(&repo.commit)
     ))?;
     print_update_hint(&config, repo, &old_commit);
-    let old_cache_in_use = config
-        .repos
-        .iter()
-        .any(|other| state::cache_key(&other.url) == old_key);
     if !lost.is_empty() {
         Report::default().warning(
             alias,
@@ -317,7 +313,7 @@ pub fn set_url(alias: &str, url: &str) -> Result<ExitCode> {
                 state::sample(&format!("cadep undeploy {alias} <target> --force"))
             ),
         );
-    } else if !old_cache_in_use {
+    } else if !cache_in_use(&config, &old_key) {
         remove_cache(&old_url)?;
     }
     Ok(ExitCode::SUCCESS)
@@ -336,7 +332,9 @@ pub fn remove(alias: &str) -> Result<ExitCode> {
     }
     let repo = config.repos.remove(index);
     config.save(&path)?;
-    remove_cache(&repo.url)?;
+    if !cache_in_use(&config, &state::cache_key(&repo.url)) {
+        remove_cache(&repo.url)?;
+    }
     eprintln!("removed {alias}");
     Ok(ExitCode::SUCCESS)
 }
@@ -515,6 +513,15 @@ fn fetch_pinned<'a>(
             Some((short(commit), format!("{new_error:#}\n  {old_error:#}")))
         })
         .collect()
+}
+
+/// Whether a registered source has the cache `key`: URLs that differ only in credentials share one
+/// cache, which can be the only copy of pinned commits
+fn cache_in_use(config: &Config, key: &str) -> bool {
+    config
+        .repos
+        .iter()
+        .any(|repo| state::cache_key(&repo.url) == key)
 }
 
 /// Deletes the source cache and the scan cache of `url`, when present

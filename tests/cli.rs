@@ -541,7 +541,7 @@ fn repo_add_of_a_url_registered_under_another_alias_fails() {
 }
 
 #[test]
-fn repo_remove_deletes_the_caches_even_when_another_alias_has_the_url() {
+fn repo_remove_keeps_the_caches_while_another_alias_has_the_url() {
     let env = Env::new();
     let (source, _) = source_with_assets();
     env.run_ok(&["repo", "add", "src", &source.url()]);
@@ -551,11 +551,16 @@ fn repo_remove_deletes_the_caches_even_when_another_alias_has_the_url() {
     copy["alias"] = "copy".into();
     config["repos"].as_array_mut().expect("repos").push(copy);
     write_config(&env, &config);
+    let repos_cache = env.cache.path().join("repos");
+    let caches = names(&repos_cache);
 
     env.run_ok(&["repo", "remove", "src"]);
-    assert!(names(&env.cache.path().join("repos")).is_empty());
+    assert_eq!(names(&repos_cache), caches);
     config["repos"].as_array_mut().expect("repos").remove(0);
     assert_eq!(env.config_json(), config);
+
+    env.run_ok(&["repo", "remove", "copy"]);
+    assert!(names(&repos_cache).is_empty());
 }
 
 #[test]
