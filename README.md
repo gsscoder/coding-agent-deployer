@@ -1,6 +1,6 @@
 # Coding Agent Deployer
 
-![version](https://img.shields.io/badge/version-1.0.0--alpha.2-blue)
+![version](https://img.shields.io/badge/version-1.0.0--alpha.3-blue)
 [![AI: no slop](https://img.shields.io/badge/AI-no_slop-brightgreen)](#ai--no-slop)
 
 **Coding Agent Deployer** copies coding agent assets (agents and skills) from git repositories or local folders into your projects, and keeps track of them.
