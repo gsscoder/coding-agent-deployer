@@ -245,8 +245,9 @@ pub fn remove(alias: &str) -> Result<ExitCode> {
     let deployed_in = deployed_in(&config, alias);
     if !deployed_in.is_empty() {
         bail!(
-            "alias `{alias}` is deployed in: {}\n  undeploy it first",
-            deployed_in.join(", ")
+            "alias `{alias}` is deployed in:\n  {}\n  run {}",
+            deployed_in.join("\n  "),
+            state::sample(&format!("cadep repo remove {alias} --undeploy"))
         );
     }
     let repo = config.repos.remove(index);
@@ -421,7 +422,7 @@ fn remove_cache(url: &str) -> Result<()> {
     ignore_missing(fs::remove_file(&scan_cache), &scan_cache)
 }
 
-fn alias_index(config: &Config, alias: &str) -> Result<usize> {
+pub fn alias_index(config: &Config, alias: &str) -> Result<usize> {
     config
         .repos
         .iter()
@@ -430,7 +431,7 @@ fn alias_index(config: &Config, alias: &str) -> Result<usize> {
 }
 
 /// Paths of the targets that hold records of `alias`
-fn deployed_in<'a>(config: &'a Config, alias: &str) -> Vec<&'a str> {
+pub fn deployed_in<'a>(config: &'a Config, alias: &str) -> Vec<&'a str> {
     config
         .targets
         .iter()

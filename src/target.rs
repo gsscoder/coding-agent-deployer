@@ -46,7 +46,7 @@ impl TargetDir {
         })
     }
 
-    /// Target directory that no longer exists (`undeploy` only): absolute path, no coding agents
+    /// Target directory that no longer exists (record removal only): absolute path, no coding agents
     pub fn absent(target: &Path) -> Result<Self> {
         // ponytail: links and short names are not resolved (spec ceiling), so the user types the
         // regular full path; canonicalize the longest existing ancestor if that is not enough
@@ -200,10 +200,18 @@ impl TargetDir {
         Ok(())
     }
 
-    /// Message of the changed-file conflict of `record`
+    /// Message of the changed-file conflict of `record`, for a command that has `--force`
     pub fn changed_conflict(&self, record: &Record) -> Result<String> {
         Ok(format!(
-            "changed file conflict: {} differs from commit {}\n  --force discards the changes",
+            "{}\n  --force discards the changes",
+            self.changed_files(record)?
+        ))
+    }
+
+    /// The changed-file conflict of `record`, without a way to override it
+    pub fn changed_files(&self, record: &Record) -> Result<String> {
+        Ok(format!(
+            "changed file conflict: {} differs from commit {}",
             self.relative(&self.location(record)?).display(),
             short(&record.commit)
         ))

@@ -9,10 +9,10 @@ use crate::agents::{PROFILES, describe_fields, matches_name_pattern};
 use crate::git;
 use crate::pattern::matches_asset;
 use crate::repo::{self, Layout};
-use crate::report::Report;
+use crate::report::{Report, error_line};
 use crate::scan::skill_class;
 use crate::state::{
-    self, Asset, Config, Kind, Record, RepoEntry, Target, printable, redact, sample, short,
+    self, Asset, Config, Kind, Record, RepoEntry, Target, printable, quote, redact, sample, short,
 };
 use crate::target::{TargetDir, subject};
 
@@ -754,32 +754,163 @@ fn check_deploy(
 }
 
 pub fn undeploy(alias: &str, target: &Path, force: bool) -> Result<ExitCode> {
+    let target = resolve_or_absent(target)?;
+    Ok(target.run(|report| undeploy_records(alias, &target, force, report).map(drop)))
+}
+
+/// Undeploys `alias` from all targets, then removes the source. A check that fails in one target
+/// stops the command before the first delete
+pub fn remove_source(alias: &str) -> Result<ExitCode> {
+    let config = Config::load(&state::config_path()?)?;
+    repo::alias_index(&config, alias)?;
+    let paths = repo::deployed_in(&config, alias);
+    let mut targets = Vec::with_capacity(paths.len());
+    let mut commands = String::new();
+    for &path in &paths {
+        match check_undeploy(&config, alias, path) {
+            Preflight::Passed(target) => targets.push(target),
+            // the double quotes that a `'` needs expand `$` and backticks: no command then
+            Preflight::Forceable if !(path.contains('\'') && path.contains(['$', '`'])) => {
+                let command = format!("cadep undeploy {alias} {} --force", quote(path));
+                commands.push_str(&format!("\n  run {}", sample(&command)));
+            }
+            Preflight::Forceable | Preflight::Blocked => {}
+        }
+    }
+    if targets.len() < paths.len() {
+        bail!("nothing was deleted; the source `{alias}` stays{commands}");
+    }
+    let layout = repo::change_layout(repo::widest(
+        config
+            .targets
+            .iter()
+            .flat_map(|target| &target.records)
+            .filter(|record| record.alias == alias)
+            .map(|record| record.name.as_str()),
+    ));
+    let mut stopped = false;
+    for target in &targets {
+        // the exit code of the run is opaque; a record error keeps its record, so `repo::remove`
+        // fails below, but an error that stops the run can come after the last record
+        let _ = target.run(|report| {
+            let result = undeploy_records(alias, target, false, report).and_then(|removed| {
+                removed
+                    .iter()
+                    .try_for_each(|record| repo::print_change("removed", record, layout.as_ref()))
+            });
+            stopped |= result.is_err();
+            result
+        });
+    }
+    // loads the config again: refuses, and keeps the source, while a target has a record
+    let code = repo::remove(alias)?;
+    Ok(if stopped { ExitCode::FAILURE } else { code })
+}
+
+/// Result of the checks of one target before `remove_source` deletes anything
+enum Preflight {
+    Passed(TargetDir),
+    /// Each failure is a checked changed-file conflict, which `undeploy --force` overrides
+    Forceable,
+    Blocked,
+}
+
+/// Target of `undeploy`: it can be a directory that no longer exists
+fn resolve_or_absent(target: &Path) -> Result<TargetDir> {
     let exists = target
         .try_exists()
         .with_context(|| format!("cannot resolve target {}", target.display()))?;
-    let target = if exists {
-        TargetDir::resolve(target)?
+    if exists {
+        TargetDir::resolve(target)
     } else {
-        TargetDir::absent(target)?
-    };
-    Ok(target.run(|report| undeploy_records(alias, &target, force, report)))
+        TargetDir::absent(target)
+    }
 }
 
+/// The checks of `undeploy` without `--force` for the records of `alias` in the target at `path`,
+/// without a delete; prints each failure
+fn check_undeploy(config: &Config, alias: &str, path: &str) -> Preflight {
+    let print_failure = |reason: String| eprintln!("{}", error_line(format!("{path}: {reason}")));
+    let target = match resolve_or_absent(Path::new(path)) {
+        Ok(target) => target,
+        Err(e) => {
+            print_failure(format!("{e:#}"));
+            return Preflight::Blocked;
+        }
+    };
+    // a link in the stored path gives another key, under which the records are not found
+    let entry = config.targets.iter().position(|entry| entry.path == path);
+    if target.position_in(config) != entry {
+        print_failure(format!(
+            "resolves to {}; move the directory back, or remove the link (its files stay)",
+            target.key
+        ));
+        return Preflight::Blocked;
+    }
+    let (mut changed, mut blocked) = (false, false);
+    for record in target
+        .records(config)
+        .iter()
+        .filter(|record| record.alias == alias && has_files(&target, record))
+    {
+        let reason = match undeploy_conflict(&target, config, record) {
+            Ok(None) => continue,
+            Ok(Some(conflict)) => {
+                changed = true;
+                conflict
+            }
+            Err(e) => {
+                blocked = true;
+                format!("{e:#}")
+            }
+        };
+        print_failure(format!("{}: {reason}", subject(record)));
+    }
+    match (blocked, changed) {
+        (true, _) => Preflight::Blocked,
+        (false, true) => Preflight::Forceable,
+        (false, false) => Preflight::Passed(target),
+    }
+}
+
+/// The changed-file conflict of `record`, if it has one; an error is a failure that
+/// `undeploy --force` must not be offered for
+fn undeploy_conflict(
+    target: &TargetDir,
+    config: &Config,
+    record: &Record,
+) -> Result<Option<String>> {
+    // with `force`, `check_off` runs only the checks that nothing overrides
+    target.check_off(config, record, true)?;
+    if !target.inspect(config, record)?.changed {
+        return Ok(None);
+    }
+    target.changed_files(record).map(Some)
+}
+
+/// True when `undeploy` has files of `record` to delete. Files exist only for an active record in
+/// a present coding agent folder; a target directory that no longer exists has none
+fn has_files(target: &TargetDir, record: &Record) -> bool {
+    record.active && target.has_coding_agent(&record.coding_agent)
+}
+
+/// Removes the records of `alias` from `target`, and their files; returns the removed records
 fn undeploy_records(
     alias: &str,
     target: &TargetDir,
     force: bool,
     report: &mut Report,
-) -> Result<()> {
+) -> Result<Vec<Record>> {
     let config_path = state::config_path()?;
     let mut config = Config::load(&config_path)?;
+    let mut removed_records = Vec::new();
     if !target
         .records(&config)
         .iter()
         .any(|record| record.alias == alias)
     {
         eprintln!("no assets deployed from {alias}");
-        return Ok(());
+        return Ok(removed_records);
     }
     let mut index = 0;
     while let Some(record) = target.records(&config).get(index) {
@@ -787,10 +918,8 @@ fn undeploy_records(
             index += 1;
             continue;
         }
-        // files exist only in a present coding agent folder; a target directory that no longer
-        // exists has none, so its records go without file or source access
-        let has_files = record.active && target.has_coding_agent(&record.coding_agent);
-        let deleted = if has_files {
+        // a record without files goes without file or source access
+        let deleted = if has_files(target, record) {
             target
                 .check_unchanged(&config, record, force)
                 .and_then(|()| target.dematerialize(record))
@@ -812,8 +941,9 @@ fn undeploy_records(
         } else {
             report.updated();
         }
+        removed_records.push(removed);
     }
-    Ok(())
+    Ok(removed_records)
 }
 
 pub fn show(target: &Path) -> Result<ExitCode> {

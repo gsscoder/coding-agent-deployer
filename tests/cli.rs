@@ -446,6 +446,301 @@ fn repo_remove_deletes_the_entry_and_cache_files() {
     assert!(names(&repos_cache).is_empty());
 }
 
+// repo remove with targets
+
+/// Source of `deploy_source` as `src`, deployed to two targets; the targets are in config order
+fn deployed_in_two_targets(env: &Env) -> (common::Source, [TempDir; 2]) {
+    let (source, _) = deploy_source(env, "src");
+    let mut targets = [claude_target(), claude_target()];
+    for target in &targets {
+        env.run_ok(&["deploy", "src", path_str(target.path())]);
+    }
+    let first = env.config_json()["targets"][0]["path"].clone();
+    if first != target_key(targets[0].path()) {
+        targets.swap(0, 1);
+    }
+    (source, targets)
+}
+
+/// Asserts that agent `foo` and skill `bar` of `deploy_source` are in `target`
+fn assert_deployed(target: &TempDir) {
+    assert_eq!(read(agent_file(target, "foo")), AGENT_FOO);
+    assert_eq!(read(skill_dir(target, "bar").join("SKILL.md")), SKILL_BAR);
+}
+
+/// Runs `repo remove src --undeploy`, which must refuse without a row; returns its stderr
+fn refused_undeploy(env: &Env) -> String {
+    let removed = env.run(&["repo", "remove", "src", "--undeploy"]);
+    assert_eq!(code(&removed), 1, "{}", stderr(&removed));
+    assert_eq!(stdout(&removed), "");
+    stderr(&removed)
+}
+
+#[test]
+fn repo_remove_without_undeploy_lists_each_target_and_the_command() {
+    // the user must learn where the alias is deployed and which command removes all of it
+    let env = Env::new();
+    let (_source, targets) = deployed_in_two_targets(&env);
+    let config = env.config_json();
+    let repos_cache = env.cache.path().join("repos");
+    let caches = names(&repos_cache);
+
+    let removed = env.run(&["repo", "remove", "src"]);
+    assert_eq!(code(&removed), 1);
+    assert_eq!(stdout(&removed), "");
+    let [first, second] = targets.each_ref().map(|target| target_key(target.path()));
+    assert_eq!(
+        stderr(&removed),
+        format!(
+            "error: alias `src` is deployed in:\n  {first}\n  {second}\n  \
+             run cadep repo remove src --undeploy\n"
+        )
+    );
+    assert_eq!(env.config_json(), config);
+    assert_eq!(names(&repos_cache), caches);
+    targets.iter().for_each(assert_deployed);
+}
+
+#[test]
+fn repo_remove_with_undeploy_removes_the_assets_of_every_target_and_the_source() {
+    // one command must replace an `undeploy` in each target plus `repo remove`
+    let env = Env::new();
+    let (_source, targets) = deployed_in_two_targets(&env);
+
+    let removed = env.run(&["repo", "remove", "src", "--undeploy"]);
+    assert_eq!(code(&removed), 0, "{}", stderr(&removed));
+    let out = stdout(&removed);
+    let mut rows: Vec<&str> = out.lines().collect();
+    rows.sort_unstable();
+    let agent = "removed\tclaude-code\tagent\tfoo\tsrc";
+    let skill = "removed\tclaude-code\tskill\tbar\tsrc";
+    assert_eq!(rows, [agent, agent, skill, skill]);
+    let err = stderr(&removed);
+    for target in &targets {
+        assert!(err.contains(&header(target.path(), "claude-code")), "{err}");
+        assert!(!agent_file(target, "foo").exists());
+        assert!(!skill_dir(target, "bar").exists());
+    }
+    assert_eq!(
+        err.matches(&summary_with_deleted(0, 2, 0, 0)).count(),
+        2,
+        "{err}"
+    );
+    assert_eq!(err.matches(RELOAD_HINT).count(), 2, "{err}");
+    assert!(err.ends_with("removed src\n"), "{err}");
+    let config = env.config_json();
+    assert_eq!(config["targets"], serde_json::json!([]));
+    assert_eq!(config["repos"], serde_json::json!([]));
+    assert!(names(&env.cache.path().join("repos")).is_empty());
+}
+
+#[test]
+fn repo_remove_with_undeploy_of_a_changed_file_deletes_nothing_in_any_target() {
+    // the check of all targets comes before the first delete: no half-removed source
+    let env = Env::new();
+    let (_source, [clean, changed]) = deployed_in_two_targets(&env);
+    let edited = agent_file(&changed, "foo");
+    std::fs::write(&edited, b"edited\n").expect("edit agent");
+    let config = env.config_json();
+    let repos_cache = env.cache.path().join("repos");
+    let caches = names(&repos_cache);
+
+    let err = refused_undeploy(&env);
+    assert!(err.contains("claude-code agent foo"), "{err}");
+    assert!(err.contains("changed file conflict"), "{err}");
+    // `repo remove` has no `--force`
+    assert!(!err.contains("--force discards"), "{err}");
+    let force = |target: &TempDir| {
+        let key = target_key(target.path());
+        format!("cadep undeploy src '{key}' --force")
+    };
+    assert!(err.contains(&force(&changed)), "{err}");
+    assert!(!err.contains(&force(&clean)), "{err}");
+    assert_deployed(&clean);
+    assert_eq!(read(&edited), b"edited\n");
+    assert_eq!(read(skill_dir(&changed, "bar").join("SKILL.md")), SKILL_BAR);
+    assert_eq!(env.config_json(), config);
+    assert_eq!(names(&repos_cache), caches);
+}
+
+#[test]
+fn repo_remove_with_undeploy_of_a_target_that_became_a_link_deletes_nothing() {
+    // the link resolves to a path with no records: the other target must not be undeployed
+    let env = Env::new();
+    let (_source, [clean, linked]) = deployed_in_two_targets(&env);
+    let parent = TempDir::new().expect("temp dir");
+    let moved = parent.path().join("moved");
+    std::fs::rename(linked.path(), &moved).expect("move target");
+    link_dir(&moved, linked.path());
+    let config = env.config_json();
+
+    let err = refused_undeploy(&env);
+    assert!(err.contains("resolves to"), "{err}");
+    assert!(!err.contains("--force"), "{err}");
+    assert_deployed(&clean);
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_remove_with_undeploy_of_a_target_replaced_by_a_file_gives_no_force_command() {
+    let env = Env::new();
+    let (_source, [clean, replaced]) = deployed_in_two_targets(&env);
+    std::fs::remove_dir_all(replaced.path()).expect("delete target");
+    std::fs::write(replaced.path(), b"file").expect("write file");
+
+    let err = refused_undeploy(&env);
+    assert!(err.contains("is not a directory"), "{err}");
+    assert!(!err.contains("--force"), "{err}");
+    assert_deployed(&clean);
+    std::fs::remove_file(replaced.path()).expect("delete file");
+}
+
+#[test]
+fn repo_remove_with_undeploy_accepts_a_deleted_target_and_an_inactive_record() {
+    // records without files must not block the removal, and no file of the user is deleted
+    let env = Env::new();
+    let (_source, [kept, gone]) = deployed_in_two_targets(&env);
+    let off = set_asset(&env, &kept, "agent", &["off", "foo"]);
+    assert_eq!(code(&off), 0, "{}", stderr(&off));
+    // an inactive record has no files: a file at its location is untracked
+    let untracked = agent_file(&kept, "foo");
+    write_files(kept.path(), &[(".claude/agents/foo.md", b"mine\n")]);
+    std::fs::remove_dir_all(gone.path()).expect("delete target");
+
+    let removed = env.run(&["repo", "remove", "src", "--undeploy"]);
+    assert_eq!(code(&removed), 0, "{}", stderr(&removed));
+    assert_eq!(stdout(&removed).lines().count(), 4, "{}", stdout(&removed));
+    assert_eq!(read(&untracked), b"mine\n");
+    assert!(!skill_dir(&kept, "bar").exists());
+    assert!(!gone.path().exists());
+    let config = env.config_json();
+    assert_eq!(config["targets"], serde_json::json!([]));
+    assert_eq!(config["repos"], serde_json::json!([]));
+}
+
+#[test]
+fn repo_remove_with_undeploy_keeps_the_assets_of_another_alias() {
+    // only the named source goes: other sources share the target
+    let env = Env::new();
+    let _source = deploy_source(&env, "src");
+    let other = common::Source::new();
+    other.commit(&[("agents/baz.md", AGENT_BAZ)], &[]);
+    env.run_ok(&["repo", "add", "other", &other.url()]);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir]);
+    env.run_ok(&["deploy", "other", dir]);
+
+    env.run_ok(&["repo", "remove", "src", "--undeploy"]);
+    let claude = target.path().join(".claude");
+    assert_eq!(names(&claude.join("agents")), ["baz.md"]);
+    assert_eq!(read(agent_file(&target, "baz")), AGENT_BAZ);
+    assert!(!skill_dir(&target, "bar").exists());
+    assert_eq!(record_keys(&env), ["agent baz other"]);
+    let repos = env.config_json()["repos"].clone();
+    assert_eq!(repos.as_array().expect("repos").len(), 1);
+    assert_eq!(repos[0]["alias"], "other");
+    // the cache of `other` stays usable
+    env.run_ok(&["repo", "show", "other"]);
+    assert_eq!(names(&env.cache.path().join("repos")).len(), 2);
+}
+
+#[test]
+fn repo_remove_with_undeploy_and_no_targets_removes_the_source() {
+    // the flag must be safe to give when nothing is deployed
+    let env = Env::new();
+    let _source = deploy_source(&env, "src");
+
+    let removed = env.run(&["repo", "remove", "src", "--undeploy"]);
+    assert_eq!(code(&removed), 0, "{}", stderr(&removed));
+    assert_eq!(stdout(&removed), "");
+    assert_eq!(stderr(&removed), "removed src\n");
+    assert_eq!(env.config_json()["repos"], serde_json::json!([]));
+    assert!(names(&env.cache.path().join("repos")).is_empty());
+}
+
+#[test]
+fn repo_remove_with_undeploy_of_an_unchecked_record_gives_no_force_command() {
+    // `--force` would delete an edit that no check could report to the user
+    let env = Env::new();
+    let (source, [clean, changed]) = deployed_in_two_targets(&env);
+    let edited = agent_file(&changed, "foo");
+    std::fs::write(&edited, b"edited\n").expect("edit agent");
+    let config = env.config_json();
+    drop(source);
+    std::fs::remove_dir_all(env.cache.path().join("repos")).expect("delete cache");
+
+    let err = refused_undeploy(&env);
+    assert!(!err.contains("--force"), "{err}");
+    assert_deployed(&clean);
+    assert_eq!(read(&edited), b"edited\n");
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_remove_with_undeploy_gives_no_force_command_for_an_unquotable_path() {
+    // in double quotes, which the `'` needs, bash and PowerShell expand the `$`
+    let env = Env::new();
+    let _source = deploy_source(&env, "src");
+    let parent = TempDir::new().expect("temp dir");
+    let target = parent.path().join("it's $x");
+    std::fs::create_dir_all(target.join(".claude")).expect("create target");
+    env.run_ok(&["deploy", "src", path_str(&target)]);
+    let edited = target.join(".claude").join("agents").join("foo.md");
+    std::fs::write(&edited, b"edited\n").expect("edit agent");
+
+    let err = refused_undeploy(&env);
+    assert!(err.contains("changed file conflict"), "{err}");
+    assert!(!err.contains("--force"), "{err}");
+    assert_eq!(read(&edited), b"edited\n");
+}
+
+#[test]
+fn repo_remove_with_undeploy_of_a_skill_linked_outside_deletes_nothing() {
+    // identical content: only path safety, which `--force` does not override, stops the delete
+    let env = Env::new();
+    let (_source, [clean, linked]) = deployed_in_two_targets(&env);
+    let parent = TempDir::new().expect("temp dir");
+    let moved = parent.path().join("bar");
+    let skill = skill_dir(&linked, "bar");
+    std::fs::rename(&skill, &moved).expect("move skill");
+    link_dir(&moved, &skill);
+    let config = env.config_json();
+
+    let err = refused_undeploy(&env);
+    assert!(err.contains("path safety"), "{err}");
+    assert!(!err.contains("--force"), "{err}");
+    assert_deployed(&clean);
+    assert_deployed(&linked);
+    assert_eq!(env.config_json(), config);
+}
+
+#[cfg(windows)]
+#[test]
+fn repo_remove_with_undeploy_keeps_the_source_when_a_delete_fails() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let env = Env::new();
+    let (_source, [held, other]) = deployed_in_two_targets(&env);
+    // share mode `FILE_SHARE_READ`: the checks can read the file, the delete fails
+    let _open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(agent_file(&held, "foo"))
+        .expect("open agent");
+
+    let removed = env.run(&["repo", "remove", "src", "--undeploy"]);
+    assert_eq!(code(&removed), 1, "{}", stderr(&removed));
+    assert_eq!(read(agent_file(&held, "foo")), AGENT_FOO);
+    assert!(!skill_dir(&held, "bar").exists());
+    assert!(!agent_file(&other, "foo").exists());
+    assert!(!skill_dir(&other, "bar").exists());
+    assert_eq!(record_keys(&env), ["agent foo src"]);
+    let config = env.config_json();
+    assert_eq!(config["targets"].as_array().expect("targets").len(), 1);
+    assert_eq!(config["repos"][0]["alias"], "src");
+}
+
 // show
 
 #[test]

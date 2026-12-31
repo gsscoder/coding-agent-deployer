@@ -112,7 +112,12 @@ enum RepoCommand {
         git_ref: String,
     },
     /// Unregister a source
-    Remove { alias: String },
+    Remove {
+        alias: String,
+        /// First remove the assets of the source from all targets
+        #[arg(long)]
+        undeploy: bool,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -176,7 +181,13 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Repo(RepoCommand::List) => repo::list(),
         Command::Repo(RepoCommand::Show { alias }) => repo::show(&alias),
         Command::Repo(RepoCommand::SetRef { alias, git_ref }) => repo::set_ref(&alias, &git_ref),
-        Command::Repo(RepoCommand::Remove { alias }) => repo::remove(&alias),
+        Command::Repo(RepoCommand::Remove { alias, undeploy }) => {
+            if undeploy {
+                deploy::remove_source(&alias)
+            } else {
+                repo::remove(&alias)
+            }
+        }
         Command::Deploy {
             source,
             target,
