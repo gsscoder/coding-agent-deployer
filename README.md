@@ -128,7 +128,6 @@ cadep undeploy cc-agents .
 | `cadep repo list` | List the registered sources: alias, URL or folder path, ref (`-` for a local folder), commit, skill count and agent count per coding agent |
 | `cadep repo show <alias>` | List the assets of a source: kind, name, class of a skill (see "Skill classes") or coding agents of an agent file, path. Invalid assets show `invalid` and the reason |
 | `cadep repo set-ref <alias> <ref>` | Change the ref of a source, fetch it, and scan it. `HEAD` means the remote HEAD. Use it to pin a tag or a commit SHA. Projects do not change until you run `update`. Not for a local folder |
-| `cadep repo set-url <alias> <url>` | Change the URL of a source, fetch it at the same ref, and scan it. Use it when a source moves. `<url>` is a URL, `owner/repo`, or a local folder (see "Local folder sources"). `cadep` contacts the old URL only when its cache and the new URL do not have a commit of your deployed assets. When it cannot get such a commit, it prints a warning: then `update` and `undeploy` need `--force` for these assets. Projects do not change until you run `update`. A URL that is registered under another alias is an error |
 | `cadep repo remove <alias>` | Unregister a source and delete its cache, unless another alias uses that cache. Refused while a project still has its assets |
 | `cadep deploy <source> <target> [[<kind>:][<folder>/...]<name>...] [--agent <id>]... [--force] [--replace]` | Fetch the source and copy its assets into the target: all of them, or only the assets that match the patterns. A `<kind>:` prefix (`agent:` or `skill:`) limits a pattern to one kind. A folder part limits a pattern to source folders (see "Folder patterns"). `--agent` selects the coding agent (`claude-code` or `grok-build`) and can occur more than once (see "Skill classes"). `<source>` is an alias, or a URL or path that `cadep` registers on first use. A local folder is refused when it is the target, holds the target, or is inside a coding agent folder of the target. Run it again to add new assets; tracked assets do not change. An asset with the same name from another source is an error; `--replace` takes it over. Prints one row per written asset: action (`written`, or `replaced` for an asset that `--replace` takes over), coding agent, kind, name, alias. Skipped assets and errors get no row |
 | `cadep undeploy <alias> <target> [--force]` | Delete the files of the source from the target and stop tracking them. Works also when the target directory no longer exists |
@@ -239,8 +238,7 @@ cadep deploy my-assets .
 - A file that `cadep` cannot read, or a file name that is not valid UTF-8, stops the scan with an error
 - `cadep` never writes into the source folder. It keeps a copy in the source cache. The source cache must not be inside the folder; if it is, `cadep` stops with an error
 - A local folder has no ref. `--ref` and `repo set-ref <alias> <ref>` fail, also for `HEAD`. `repo list` shows `-` as ref. To change the branch, run `git checkout` in the folder
-- `repo set-url` can change a source to a local folder only when no project has its assets and the source has no ref. These limits do not apply to a change from a local folder to a git URL. The ref `HEAD` counts as no ref
-- `cadep` reads the folder when you run `repo add`, `repo set-url`, `deploy`, or `update`. Later changes in the folder reach your projects with `cadep update <target>`
+- `cadep` reads the folder when you run `repo add`, `deploy`, or `update`. Later changes in the folder reach your projects with `cadep update <target>`
 - `update` prints `up to date` for the source when the contents of the folder did not change
 - If the cache is deleted, `cadep` reads the folder again. When the folder did not change, work continues. When it changed, `cadep` stops with an error; run `cadep update <target> --force`
 
@@ -258,8 +256,7 @@ cadep deploy my-assets .
 - `<key>` is the source URL without credentials, with each character other than letters, digits, `.`, `_`, and `-` replaced by `_`, then `-` and a 16-digit hash of that URL
 - `CADEP_HOME_DIR` replaces the home directory
 - The overrides are for test isolation
-- You can usually delete the cache; `cadep` builds it again. Exception: after `repo set-url` to a repository that does not have the old commits, `cadep` has them only in its cache and cannot fetch them again. Then run `cadep update <target>` for each project with assets of the source before you delete the cache
-- Do not delete the config: it is the only record of your tracked assets
+- You can delete the cache; `cadep` builds it again. Do not delete the config: it is the only record of your tracked assets
 - Only one `cadep` command works at a time. Other commands wait for the lock file `cadep.lock` next to the config
 
 ## Supported coding agents

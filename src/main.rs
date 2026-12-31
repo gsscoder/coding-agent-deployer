@@ -111,8 +111,6 @@ enum RepoCommand {
         #[arg(value_name = "REF", allow_hyphen_values = true, value_parser = parse_ref)]
         git_ref: String,
     },
-    /// Change the URL of a source and fetch it; targets change only with `update`
-    SetUrl { alias: String, url: String },
     /// Unregister a source
     Remove { alias: String },
 }
@@ -178,7 +176,6 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Repo(RepoCommand::List) => repo::list(),
         Command::Repo(RepoCommand::Show { alias }) => repo::show(&alias),
         Command::Repo(RepoCommand::SetRef { alias, git_ref }) => repo::set_ref(&alias, &git_ref),
-        Command::Repo(RepoCommand::SetUrl { alias, url }) => repo::set_url(&alias, &url),
         Command::Repo(RepoCommand::Remove { alias }) => repo::remove(&alias),
         Command::Deploy {
             source,

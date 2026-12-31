@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, IsTerminal, Write};
@@ -12,7 +11,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::agents::{PROFILES, matches_name_pattern};
 use crate::git;
-use crate::report::{Report, error_line};
+use crate::report::error_line;
 use crate::scan;
 use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Scan, printable, redact, short};
 
@@ -228,93 +227,13 @@ pub fn set_ref(alias: &str, git_ref: &str) -> Result<ExitCode> {
         short(&old_commit),
         short(&config.repos[index].commit)
     ))?;
-    print_update_hint(&config, &config.repos[index], &old_commit);
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Row on a changed URL: alias, old and new URL, old and new short commit; else alias and
-/// `unchanged`. Same hint on stderr as `set_ref`. The new URL fills its own cache, with the
-/// commits that the records pin: from the old cache, else from a URL, because the old URL can be
-/// dead. The old cache is removed only after the config save, and it stays when another alias has
-/// it or when a pinned commit is lost; a warning names the lost commits and says why
-pub fn set_url(alias: &str, url: &str) -> Result<ExitCode> {
-    let path = state::config_path()?;
-    let mut config = Config::load(&path)?;
-    let index = alias_index(&config, alias)?;
-    let repo = &config.repos[index];
-    let url = git::expand_shorthand(url)?;
-    // not `same_url`: a change of the credentials or the `.git` suffix only is a change
-    if repo.url == url {
-        print_row(format_args!(
-            "{alias}\turl {} unchanged: nothing done",
-            redact(&url)
-        ))?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    let key = state::cache_key(&url);
-    let old_key = state::cache_key(&repo.url);
-    let cache_moves = old_key != key;
-    // the key too: it ignores credentials, and aliases with one key share one cache
-    if let Some(other) = config.repos.iter().find(|other| {
-        other.alias != alias
-            && (git::same_url(&other.url, &url)
-                || cache_moves && state::cache_key(&other.url) == key)
-    }) {
-        bail!(
-            "url {} is already registered as `{}`",
-            redact(&url),
-            other.alias
+    let deployed_in = deployed_in(&config, alias);
+    if old_commit != config.repos[index].commit && !deployed_in.is_empty() {
+        eprintln!(
+            "deployed in: {}\n  run {}",
+            deployed_in.join(", "),
+            state::sample("cadep update <target>")
         );
-    }
-    if git::is_dir_source(&url) {
-        let deployed_in = deployed_in(&config, alias);
-        if !deployed_in.is_empty() {
-            bail!(
-                "cannot change the url to a folder: alias `{alias}` is deployed in: {}\n  undeploy it first",
-                deployed_in.join(", ")
-            );
-        }
-    }
-    let old_cache = state::source_cache_path(&repo.url)?;
-    let cache = state::source_cache_path(&url)?;
-    git::ensure_cache(&cache)?;
-    // `HEAD` is the same as no ref, which a folder needs
-    let git_ref = repo.git_ref.as_deref().filter(|git_ref| *git_ref != "HEAD");
-    let commit = git::fetch(&cache, &url, git_ref)?;
-    let scan = scan_for(&url, &commit)?;
-    let (lost, reasons): (Vec<&str>, Vec<String>) =
-        fetch_pinned(&config, repo, &url, &old_cache, &cache)
-            .into_iter()
-            .unzip();
-    // owned: the config changes below
-    let lost = lost.join(", ");
-    let repo = &mut config.repos[index];
-    repo.git_ref.take_if(|git_ref| git_ref == "HEAD");
-    let old_url = mem::replace(&mut repo.url, url);
-    let old_commit = mem::replace(&mut repo.commit, scan.commit);
-    config.save(&path)?;
-    let repo = &config.repos[index];
-    print_row(format_args!(
-        "{alias}\t{} → {}\t{} → {}",
-        redact(&old_url),
-        redact(&repo.url),
-        short(&old_commit),
-        short(&repo.commit)
-    ))?;
-    print_update_hint(&config, repo, &old_commit);
-    if !lost.is_empty() {
-        Report::default().warning(
-            alias,
-            format!(
-                "cannot fetch commits of deployed assets from the new or the old url: {}\n  {}\n  run {} to replace the assets, or {} to remove them",
-                lost,
-                reasons.join("\n  "),
-                state::sample("cadep update <target> --force"),
-                state::sample(&format!("cadep undeploy {alias} <target> --force"))
-            ),
-        );
-    } else if !cache_in_use(&config, &old_key) {
-        remove_cache(&old_url)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -485,36 +404,6 @@ pub fn fetch_scan(url: &str, git_ref: Option<&str>) -> Result<Scan> {
     scan_for(url, &commit)
 }
 
-/// Makes the commits that the records of `repo` pin present in `cache`: copied from `old_cache`,
-/// else fetched from `new_url`, else from the URL of `repo`; returns the lost short commits, each
-/// with the errors of both URLs
-fn fetch_pinned<'a>(
-    config: &'a Config,
-    repo: &RepoEntry,
-    new_url: &str,
-    old_cache: &Path,
-    cache: &Path,
-) -> Vec<(&'a str, String)> {
-    let pinned: BTreeSet<&str> = config
-        .targets
-        .iter()
-        .flat_map(|target| &target.records)
-        .filter(|record| record.alias == repo.alias)
-        .map(|record| record.commit.as_str())
-        .collect();
-    pinned
-        .into_iter()
-        .filter_map(|commit| {
-            if git::copy_commit(old_cache, cache, commit).is_ok() {
-                return None;
-            }
-            let new_error = git::ensure_commit(cache, new_url, commit).err()?;
-            let old_error = git::ensure_commit(cache, &repo.url, commit).err()?;
-            Some((short(commit), format!("{new_error:#}\n  {old_error:#}")))
-        })
-        .collect()
-}
-
 /// Whether a registered source has the cache `key`: URLs that differ only in credentials share one
 /// cache, which can be the only copy of pinned commits
 fn cache_in_use(config: &Config, key: &str) -> bool {
@@ -548,19 +437,6 @@ fn deployed_in<'a>(config: &'a Config, alias: &str) -> Vec<&'a str> {
         .filter(|target| target.records.iter().any(|record| record.alias == alias))
         .map(|target| target.path.as_str())
         .collect()
-}
-
-/// Names on stderr the targets that `update` must move to the new commit of `repo`; prints nothing
-/// when the commit is still `old_commit` or no target has records of `repo`
-fn print_update_hint(config: &Config, repo: &RepoEntry, old_commit: &str) {
-    let deployed_in = deployed_in(config, &repo.alias);
-    if old_commit != repo.commit && !deployed_in.is_empty() {
-        eprintln!(
-            "deployed in: {}\n  run {}",
-            deployed_in.join(", "),
-            state::sample("cadep update <target>")
-        );
-    }
 }
 
 /// Valid skills, then valid agents per coding agent id; space-joined, e.g. `skills=40 claude-code=3`.
