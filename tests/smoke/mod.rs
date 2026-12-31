@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use super::*;
 
@@ -23,9 +23,53 @@ fn blob(path: &Path) -> String {
     id
 }
 
-/// Runs cadep on a pseudo-terminal and writes `keys` when the interactive list is on screen;
-/// returns the exit code and the terminal output up to the summary line
-fn run_in_terminal(env: &Env, args: &[&str], keys: Option<&str>) -> (u32, String) {
+/// A cadep run on a pseudo-terminal
+struct Terminal {
+    child: Box<dyn Child + Send + Sync>,
+    writer: Box<dyn Write + Send>,
+    received: mpsc::Receiver<Vec<u8>>,
+    /// Output that is received so far
+    bytes: Vec<u8>,
+    /// Keeps the terminal open during the run
+    _master: Box<dyn MasterPty + Send>,
+}
+
+impl Terminal {
+    fn send(&mut self, text: &str) {
+        self.writer
+            .write_all(text.as_bytes())
+            .expect("write terminal");
+    }
+
+    /// Waits until `text` is `times` times in the output, and returns the output
+    fn wait_for(&mut self, text: &str, times: usize) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = String::from_utf8_lossy(&self.bytes);
+            if output.matches(text).count() >= times {
+                return output.into_owned();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.received.recv_timeout(left) {
+                Ok(chunk) => self.bytes.extend(chunk),
+                Err(error) => {
+                    panic!("no {times} x {text:?} in the terminal output ({error}): {output:?}")
+                }
+            }
+        }
+    }
+
+    /// Returns the exit code and the terminal output up to the summary line
+    fn finish(mut self) -> (u32, String) {
+        // the summary is the last line; no wait for EOF: ConPTY sends it only when the terminal closes
+        let output = self.wait_for("warnings: ", 1);
+        let status = self.child.wait().expect("wait for cadep");
+        (status.exit_code(), output)
+    }
+}
+
+/// Starts cadep on a pseudo-terminal
+fn start_in_terminal(env: &Env, args: &[&str]) -> Terminal {
     let piped = env.command(args);
     let mut command = CommandBuilder::new(piped.get_program());
     command.args(piped.get_args());
@@ -48,17 +92,23 @@ fn run_in_terminal(env: &Env, args: &[&str], keys: Option<&str>) -> (u32, String
         pixel_height: 0,
     };
     let terminal = native_pty_system().openpty(size).expect("open terminal");
-    let mut child = terminal.slave.spawn_command(command).expect("run cadep");
+    let child = terminal.slave.spawn_command(command).expect("run cadep");
     drop(terminal.slave);
     let mut reader = terminal.master.try_clone_reader().expect("terminal reader");
-    let mut writer = terminal.master.take_writer().expect("terminal writer");
-    let mut send = |text: &str| writer.write_all(text.as_bytes()).expect("write terminal");
+    let writer = terminal.master.take_writer().expect("terminal writer");
+    let (chunks, received) = mpsc::channel();
+    let mut run = Terminal {
+        child,
+        writer,
+        received,
+        bytes: Vec::new(),
+        _master: terminal.master,
+    };
     // ConPTY is opened with the "inherit cursor" flag: it waits for this cursor position reply
     if cfg!(windows) {
-        send("\x1b[1;1R");
+        run.send("\x1b[1;1R");
     }
 
-    let (chunks, received) = mpsc::channel();
     thread::spawn(move || {
         let mut chunk = [0; 4096];
         while let Ok(length @ 1..) = reader.read(&mut chunk) {
@@ -67,30 +117,41 @@ fn run_in_terminal(env: &Env, args: &[&str], keys: Option<&str>) -> (u32, String
             }
         }
     });
-    let mut bytes = Vec::new();
-    let mut wait_for = |text: &str| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let output = String::from_utf8_lossy(&bytes);
-            if output.contains(text) {
-                return output.into_owned();
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            match received.recv_timeout(left) {
-                Ok(chunk) => bytes.extend(chunk),
-                Err(error) => panic!("no {text:?} in the terminal output ({error}): {output:?}"),
-            }
-        }
-    };
+    run
+}
 
+/// Runs cadep on a pseudo-terminal and writes `keys` when the interactive list is on screen;
+/// returns the exit code and the terminal output up to the summary line
+fn run_in_terminal(env: &Env, args: &[&str], keys: Option<&str>) -> (u32, String) {
+    let mut terminal = start_in_terminal(env, args);
     if let Some(keys) = keys {
-        wait_for("esc: cancel");
-        send(keys);
+        terminal.wait_for("esc: cancel", 1);
+        terminal.send(keys);
     }
-    // the summary is the last line; no wait for EOF: ConPTY sends it only when the terminal closes
-    let output = wait_for("warnings: ");
-    let status = child.wait().expect("wait for cadep");
-    (status.exit_code(), output)
+    terminal.finish()
+}
+
+/// Count of write system calls of process `pid`, read when it sleeps: after a frame of the list
+/// is on screen, it sleeps only when it has made all writes of the frame
+#[cfg(target_os = "linux")]
+fn write_calls_when_idle(pid: u32) -> u64 {
+    let proc_file = |name: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/{name}")).expect("read process file")
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // the state follows the command name in parentheses
+    while !proc_file("stat")
+        .rsplit_once(") ")
+        .is_some_and(|(_, fields)| fields.starts_with('S'))
+    {
+        assert!(Instant::now() < deadline, "process {pid} does not sleep");
+        thread::yield_now();
+    }
+    proc_file("io")
+        .lines()
+        .find_map(|line| line.strip_prefix("syscw: "))
+        .and_then(|count| count.parse().ok())
+        .expect("syscw count")
 }
 
 // network
@@ -243,6 +304,47 @@ fn interactive_set_asset_changes_nothing_on_esc() {
     assert_eq!(env.config_json(), config);
     assert_eq!(read(agent_file(&target, "foo")), asset_md("foo"));
     assert!(!agent_file(&target, "baz").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "smoke: needs a pseudo-terminal"]
+fn interactive_set_asset_redraws_the_list_with_few_writes() {
+    // a write for each cursor move and row makes the list flicker
+    const ROWS: usize = 20;
+    let env = Env::new();
+    let source = common::Source::new();
+    let agents: Vec<(String, Vec<u8>)> = (0..ROWS)
+        .map(|row| format!("agent-{row:02}"))
+        .map(|name| (format!("agents/{name}.md"), asset_md(&name)))
+        .collect();
+    let files: Vec<(&str, &[u8])> = agents
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    source.commit(&files, &[]);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", &source.url(), dir]);
+
+    let mut terminal = start_in_terminal(&env, &["set-asset", "agent", dir]);
+    let pid = terminal.child.process_id().expect("process id");
+    let last_row = format!("agent-{:02}", ROWS - 1);
+    let first_frame = terminal.wait_for(&last_row, 1);
+    // all rows in one frame: the list is not paged
+    assert!(first_frame.contains("agent-00"), "{first_frame:?}");
+    let before = write_calls_when_idle(pid);
+    terminal.send("j");
+    terminal.wait_for(&last_row, 2);
+    let writes = write_calls_when_idle(pid) - before;
+    terminal.send("\x1b");
+    let (code, output) = terminal.finish();
+
+    assert!(
+        (1..=ROWS as u64 / 4).contains(&writes),
+        "{writes} writes to redraw {ROWS} rows"
+    );
+    assert_eq!(code, 0, "{output:?}");
 }
 
 #[test]

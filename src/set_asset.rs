@@ -316,8 +316,20 @@ fn pick(
         ))
         .items(&labels)
         .defaults(&initial)
-        .interact_on_opt(&Term::stdout())?;
+        .interact_on_opt(&list_term())?;
     Ok(selected.map(|selected| (0..rows.len()).map(|row| selected.contains(&row)).collect()))
+}
+
+/// Stdout for the list, buffered to redraw with few writes; unbuffered on a Windows console
+/// without ANSI support, because it moves the cursor with API calls that skip the buffer
+fn list_term() -> Term {
+    // the color check enables ANSI support; a `Term` reads that state when it is created
+    Term::stdout().features().colors_supported();
+    let buffered = Term::buffered_stdout();
+    if cfg!(windows) && !buffered.features().is_msys_tty() {
+        return Term::stdout();
+    }
+    buffered
 }
 
 /// Spec "Interactive mode" confirm: `rows` = (record index, active); `checks` = check of each

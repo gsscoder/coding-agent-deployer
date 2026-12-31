@@ -30,7 +30,7 @@ Not in this doc: CLI output formats, message texts, step order (see `spec.md`, `
 | `src/update.rs` | Commands | `update`: `fetch_sources` (one `repo::fetch_scan` per alias with records in the target, alias rows, `repos[].commit`), per-record `plan` → `Step` (includes the file check at an unmoved commit and the block of a new mismatch, `--allow-mismatch`), `apply` → `Applied`, new-asset hint (filtered by `picks`) |
 | `tests/common/mod.rs` | Test fixture | local git repo with given files; `Source::named` sets the repo dir name (derived alias); `Source::url()` = `file://` URL (git source), `Source::path()` = plain folder path (folder source); also mounted as `git::fixture` for unit tests |
 | `tests/cli.rs` | Integration tests | run the built binary against local git repos (`file://`) and plain folders (`plain_folder`, `folder_source`) |
-| `tests/smoke/mod.rs` | Smoke tests | child module of `tests/cli.rs` (`mod smoke;`, reuses its helpers); 10 `#[ignore]` tests: 3 need network (public repo `gsscoder/claude-coding-agents` at tags `v1.4.0`, `v1.5.8`; a missing repo), 7 need a pseudo-terminal (`portable-pty` dev dependency); helpers `blob`, `run_in_terminal` |
+| `tests/smoke/mod.rs` | Smoke tests | child module of `tests/cli.rs` (`mod smoke;`, reuses its helpers); 11 `#[ignore]` tests: 3 need network (public repo `gsscoder/claude-coding-agents` at tags `v1.4.0`, `v1.5.8`; a missing repo), 8 need a pseudo-terminal (`portable-pty` dev dependency; 1 of them Linux only: write count of a list redraw from `/proc/<pid>/io`); helpers `blob`, `Terminal`, `start_in_terminal`, `run_in_terminal`, `write_calls_when_idle` |
 ## Dependencies
 Direction is one-way, top to bottom; no cycles:
 ```
