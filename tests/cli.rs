@@ -548,7 +548,10 @@ fn repo_remove_with_undeploy_of_a_changed_file_deletes_nothing_in_any_target() {
     let err = refused_undeploy(&env);
     assert!(err.contains("claude-code agent foo"), "{err}");
     assert!(err.contains("changed file conflict"), "{err}");
-    // `repo remove` has no `--force`
+    assert!(
+        err.contains("or, for all targets, run cadep repo remove src --undeploy --force"),
+        "{err}"
+    );
     assert!(!err.contains("--force discards"), "{err}");
     let force = |target: &TempDir| {
         let key = target_key(target.path());
@@ -660,8 +663,8 @@ fn repo_remove_with_undeploy_and_no_targets_removes_the_source() {
 }
 
 #[test]
-fn repo_remove_with_undeploy_of_an_unchecked_record_gives_no_force_command() {
-    // `--force` would delete an edit that no check could report to the user
+fn repo_remove_with_undeploy_of_an_unchecked_record_gives_the_force_command() {
+    // without a source there is no check: the user must learn the way out, and lose no file
     let env = Env::new();
     let (source, [clean, changed]) = deployed_in_two_targets(&env);
     let edited = agent_file(&changed, "foo");
@@ -671,9 +674,23 @@ fn repo_remove_with_undeploy_of_an_unchecked_record_gives_no_force_command() {
     std::fs::remove_dir_all(env.cache.path().join("repos")).expect("delete cache");
 
     let err = refused_undeploy(&env);
-    assert!(!err.contains("--force"), "{err}");
+    assert!(
+        err.contains("or, for all targets, run cadep repo remove src --undeploy --force"),
+        "{err}"
+    );
+    assert!(err.contains("cannot check for local changes: "), "{err}");
+    for target in [&clean, &changed] {
+        let key = target_key(target.path());
+        let command = format!("cadep undeploy src '{key}' --force");
+        assert!(err.contains(&command), "{err}");
+    }
+    assert!(
+        err.contains("nothing was deleted; the source `src` stays"),
+        "{err}"
+    );
     assert_deployed(&clean);
     assert_eq!(read(&edited), b"edited\n");
+    assert_eq!(read(skill_dir(&changed, "bar").join("SKILL.md")), SKILL_BAR);
     assert_eq!(env.config_json(), config);
 }
 
@@ -691,8 +708,23 @@ fn repo_remove_with_undeploy_gives_no_force_command_for_an_unquotable_path() {
 
     let err = refused_undeploy(&env);
     assert!(err.contains("changed file conflict"), "{err}");
-    assert!(!err.contains("--force"), "{err}");
+    assert!(!err.contains("cadep undeploy"), "{err}");
+    // no command for a target: the command for all targets is not an alternative
+    assert!(
+        err.contains("\n  for all targets, run cadep repo remove src --undeploy --force"),
+        "{err}"
+    );
     assert_eq!(read(&edited), b"edited\n");
+}
+
+/// Moves skill `bar` out of `target` and links it back; returns the guard of its new folder
+fn link_skill_outside(target: &TempDir) -> TempDir {
+    let parent = TempDir::new().expect("temp dir");
+    let moved = parent.path().join("bar");
+    let skill = skill_dir(target, "bar");
+    std::fs::rename(&skill, &moved).expect("move skill");
+    link_dir(&moved, &skill);
+    parent
 }
 
 #[test]
@@ -700,11 +732,7 @@ fn repo_remove_with_undeploy_of_a_skill_linked_outside_deletes_nothing() {
     // identical content: only path safety, which `--force` does not override, stops the delete
     let env = Env::new();
     let (_source, [clean, linked]) = deployed_in_two_targets(&env);
-    let parent = TempDir::new().expect("temp dir");
-    let moved = parent.path().join("bar");
-    let skill = skill_dir(&linked, "bar");
-    std::fs::rename(&skill, &moved).expect("move skill");
-    link_dir(&moved, &skill);
+    let _outside = link_skill_outside(&linked);
     let config = env.config_json();
 
     let err = refused_undeploy(&env);
@@ -713,6 +741,50 @@ fn repo_remove_with_undeploy_of_a_skill_linked_outside_deletes_nothing() {
     assert_deployed(&clean);
     assert_deployed(&linked);
     assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_remove_with_undeploy_and_force_deletes_changed_files_and_removes_the_source() {
+    let env = Env::new();
+    let (source, [clean, changed]) = deployed_in_two_targets(&env);
+    std::fs::write(agent_file(&changed, "foo"), b"edited\n").expect("edit agent");
+    // the source is gone too: no check for changes is possible
+    drop(source);
+    std::fs::remove_dir_all(env.cache.path().join("repos")).expect("delete cache");
+
+    env.run_ok(&["repo", "remove", "src", "--undeploy", "--force"]);
+    for target in [&clean, &changed] {
+        assert!(!agent_file(target, "foo").exists());
+        assert!(!skill_dir(target, "bar").exists());
+    }
+    assert_eq!(env.config_json()["targets"], serde_json::json!([]));
+    assert_eq!(env.config_json()["repos"], serde_json::json!([]));
+}
+
+#[test]
+fn repo_remove_with_undeploy_and_force_of_a_skill_linked_outside_deletes_nothing() {
+    let env = Env::new();
+    let (_source, [clean, linked]) = deployed_in_two_targets(&env);
+    let _outside = link_skill_outside(&linked);
+    let config = env.config_json();
+
+    let removed = env.run(&["repo", "remove", "src", "--undeploy", "--force"]);
+    assert_eq!(code(&removed), 1, "{}", stderr(&removed));
+    assert!(
+        stderr(&removed).contains("path safety"),
+        "{}",
+        stderr(&removed)
+    );
+    assert_deployed(&clean);
+    assert_deployed(&linked);
+    assert_eq!(env.config_json(), config);
+}
+
+#[test]
+fn repo_remove_with_force_and_without_undeploy_is_a_usage_error() {
+    let env = Env::new();
+    let removed = env.run(&["repo", "remove", "src", "--force"]);
+    assert_eq!(code(&removed), 2, "{}", stderr(&removed));
 }
 
 #[cfg(windows)]
@@ -4435,6 +4507,23 @@ fn update_of_a_folder_whose_snapshot_is_gone_and_changed_fails_for_the_record() 
 }
 
 #[test]
+fn undeploy_of_a_folder_whose_snapshot_is_gone_and_changed_gives_only_the_force_hint() {
+    // the ways out that `update` gives do not undeploy, and one of them overwrites edits
+    let env = Env::new();
+    let (_root, _folder, target, _lost) = deployed_folder_with_lost_snapshot(&env);
+
+    let undeployed = env.run(&["undeploy", "src", path_str(target.path())]);
+    assert_eq!(code(&undeployed), 1);
+    let err = stderr(&undeployed);
+    assert!(
+        err.contains("is gone and the folder changed\n  --force deletes the files"),
+        "{err}"
+    );
+    assert!(!err.contains("cadep update"), "{err}");
+    assert!(!err.contains("cadep repo remove"), "{err}");
+}
+
+#[test]
 fn update_force_of_a_folder_works_when_the_old_snapshot_is_gone() {
     // the old commit is only the baseline of change detection, which `--force` skips
     let env = Env::new();
@@ -4459,6 +4548,103 @@ fn update_force_of_a_folder_works_when_the_old_snapshot_is_gone() {
     for record in first_records(&env) {
         assert_eq!(record["commit"], new.as_str());
     }
+}
+
+/// Deletes the folder of a folder source and the source cache: no check for changes can run
+fn lose_folder_source(env: &Env, folder: &Path) {
+    std::fs::remove_dir_all(folder).expect("delete folder");
+    std::fs::remove_dir_all(env.cache.path().join("repos")).expect("delete source cache");
+}
+
+#[test]
+fn undeploy_of_a_lost_source_needs_force_and_then_the_source_can_be_removed() {
+    // a deleted source must not leave the user with records that no command removes
+    let env = Env::new();
+    let (_root, folder, target) = deployed_folder(&env);
+    let dir = path_str(target.path());
+    let config = env.config_json();
+    lose_folder_source(&env, &folder);
+
+    let undeployed = env.run(&["undeploy", "src", dir]);
+    assert_eq!(code(&undeployed), 1);
+    let err = stderr(&undeployed);
+    for subject in ["agent foo", "skill bar"] {
+        let error = format!("error: claude-code {subject}: cannot check for local changes: ");
+        assert!(err.contains(&error), "{err}");
+    }
+    assert_eq!(
+        err.matches("\n  --force deletes the files without this check\n")
+            .count(),
+        2,
+        "{err}"
+    );
+    assert_deployed(&target);
+    assert_eq!(env.config_json()["targets"], config["targets"]);
+
+    let forced = env.run(&["undeploy", "src", dir, "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
+    assert!(!agent_file(&target, "foo").exists());
+    assert!(!skill_dir(&target, "bar").exists());
+    assert_eq!(env.config_json()["targets"], serde_json::json!([]));
+
+    env.run_ok(&["repo", "remove", "src"]);
+    assert_eq!(env.config_json()["repos"], serde_json::json!([]));
+}
+
+#[test]
+fn undeploy_of_a_lost_source_gives_no_force_hint_for_a_skill_linked_outside() {
+    // `--force` does not override path safety: a hint for it would not help
+    let env = Env::new();
+    let (_root, folder, target) = deployed_folder(&env);
+    let _outside = link_skill_outside(&target);
+    let config = env.config_json();
+    lose_folder_source(&env, &folder);
+
+    // one blocked record: no command for the target
+    let err = refused_undeploy(&env);
+    assert!(err.contains("path safety"), "{err}");
+    assert!(!err.contains("--force"), "{err}");
+
+    let undeployed = env.run(&["undeploy", "src", path_str(target.path())]);
+    assert_eq!(code(&undeployed), 1);
+    let err = stderr(&undeployed);
+    assert!(
+        err.contains("error: claude-code skill bar: path safety"),
+        "{err}"
+    );
+    // the only hint belongs to agent `foo`, which has no link
+    assert_eq!(err.matches("--force").count(), 1, "{err}");
+    assert_deployed(&target);
+    assert_eq!(env.config_json()["targets"], config["targets"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn undeploy_of_an_unreadable_file_needs_force() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let (_root, _folder, target) = deployed_folder(&env);
+    let file = agent_file(&target, "foo");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let err = refused_undeploy(&env);
+    assert!(
+        err.contains("run cadep repo remove src --undeploy --force"),
+        "{err}"
+    );
+
+    let undeployed = env.run(&["undeploy", "src", path_str(target.path())]);
+    assert_eq!(code(&undeployed), 1);
+    let err = stderr(&undeployed);
+    assert!(
+        err.contains("agent foo: cannot check for local changes: "),
+        "{err}"
+    );
+    assert!(file.exists());
+
+    env.run_ok(&["undeploy", "src", path_str(target.path()), "--force"]);
+    assert!(!file.exists());
 }
 
 #[test]

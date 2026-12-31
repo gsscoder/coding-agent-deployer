@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{self, Path, PathBuf};
@@ -156,6 +157,24 @@ pub fn fetch(cache: &Path, url: &str, git_ref: Option<&str>) -> Result<String> {
     Ok(object_name(&commit))
 }
 
+/// A folder snapshot that cannot be restored; holds the cause, and displays it with the ways out
+#[derive(Debug)]
+pub struct SnapshotGone(pub String);
+
+impl fmt::Display for SnapshotGone {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "{}\n  run {}\n  with no deployment of the source, run {}, then add it again",
+            self.0,
+            sample("cadep update <target> --force"),
+            sample("cadep repo remove <alias>")
+        )
+    }
+}
+
+impl std::error::Error for SnapshotGone {}
+
 /// Makes `commit` present in the cache; fetches it from `url` only when absent; a folder source
 /// is snapshotted again, once per run, which restores `commit` only when the folder is unchanged
 pub fn ensure_commit(cache: &Path, url: &str, commit: &str) -> Result<()> {
@@ -165,14 +184,10 @@ pub fn ensure_commit(cache: &Path, url: &str, commit: &str) -> Result<()> {
     }
     if is_dir_source(url) {
         if !resnapshot_matches(cache, url, commit)? {
-            bail!(
-                "snapshot {} of {url} is gone and the folder changed\n  \
-                 run {}\n  \
-                 with no deployment of the source, run {}, then add it again",
-                short(commit),
-                sample("cadep update <target> --force"),
-                sample("cadep repo remove <alias>")
-            );
+            bail!(SnapshotGone(format!(
+                "snapshot {} of {url} is gone and the folder changed",
+                short(commit)
+            )));
         }
         return Ok(());
     }

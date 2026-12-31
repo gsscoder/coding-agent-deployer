@@ -119,6 +119,9 @@ enum RepoCommand {
         /// First remove the assets of the source from all targets
         #[arg(long)]
         undeploy: bool,
+        /// Delete changed files, and files that cannot be checked for changes
+        #[arg(long, requires = "undeploy")]
+        force: bool,
     },
 }
 
@@ -184,9 +187,13 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Repo(RepoCommand::Show { alias }) => repo::show(&alias),
         Command::Repo(RepoCommand::SetRef { alias, git_ref }) => repo::set_ref(&alias, &git_ref),
         Command::Repo(RepoCommand::Rename { alias, new_alias }) => repo::rename(&alias, &new_alias),
-        Command::Repo(RepoCommand::Remove { alias, undeploy }) => {
+        Command::Repo(RepoCommand::Remove {
+            alias,
+            undeploy,
+            force,
+        }) => {
             if undeploy {
-                deploy::remove_source(&alias)
+                deploy::remove_source(&alias, force)
             } else {
                 repo::remove(&alias)
             }
