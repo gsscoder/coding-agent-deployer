@@ -743,6 +743,204 @@ fn repo_remove_with_undeploy_keeps_the_source_when_a_delete_fails() {
 
 // show
 
+// repo rename
+
+/// `config` with the alias `old` replaced by `new` in the repos, the records and the `picks` keys
+fn with_alias_renamed(config: &serde_json::Value, old: &str, new: &str) -> serde_json::Value {
+    let rename = |entry: &mut serde_json::Value| {
+        if entry["alias"] == old {
+            entry["alias"] = new.into();
+        }
+    };
+    let mut config = config.clone();
+    let repos = config["repos"].as_array_mut().expect("repos");
+    repos.iter_mut().for_each(rename);
+    for target in config["targets"].as_array_mut().expect("targets") {
+        let records = target["records"].as_array_mut().expect("records");
+        records.iter_mut().for_each(rename);
+        if let Some(picks) = target
+            .get_mut("picks")
+            .and_then(|picks| picks.as_object_mut())
+            && let Some(patterns) = picks.remove(old)
+        {
+            picks.insert(new.to_owned(), patterns);
+        }
+    }
+    config
+}
+
+#[test]
+fn repo_rename_changes_only_the_alias_in_the_config_of_every_target() {
+    // a rename changes a label: no asset is written again and no source is fetched again
+    let env = Env::new();
+    let (_source, targets) = deployed_in_two_targets(&env);
+    let config = env.config_json();
+    let repos_cache = env.cache.path().join("repos");
+    let caches = names(&repos_cache);
+
+    let renamed = env.run(&["repo", "rename", "src", "team"]);
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+    assert_eq!(stdout(&renamed), "");
+    assert_eq!(stderr(&renamed), "renamed src \u{2192} team\n");
+    assert_eq!(
+        env.config_json(),
+        with_alias_renamed(&config, "src", "team")
+    );
+    assert_eq!(names(&repos_cache), caches);
+    targets.iter().for_each(assert_deployed);
+}
+
+#[test]
+fn repo_rename_moves_the_picks_to_the_new_alias() {
+    // a lost pick would make a later `update` suggest the assets that the user left out
+    let env = Env::new();
+    let _source = pick_source(&env);
+    let target = claude_target();
+    env.run_ok(&["deploy", "src", path_str(target.path()), "review-*", "lint"]);
+
+    env.run_ok(&["repo", "rename", "src", "team"]);
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "team": ["review-*", "lint"] })
+    );
+}
+
+#[test]
+fn repo_rename_keeps_the_entry_records_and_picks_of_another_source() {
+    // sources share a target: only the named one gets the new label
+    let env = Env::new();
+    let _source = deploy_source(&env, "src");
+    let _other = add_other_source(&env, &[("agents/baz.md", AGENT_BAZ)]);
+    let target = claude_target();
+    let dir = path_str(target.path());
+    env.run_ok(&["deploy", "src", dir, "foo"]);
+    env.run_ok(&["deploy", "other", dir, "baz"]);
+    let config = env.config_json();
+
+    env.run_ok(&["repo", "rename", "src", "team"]);
+    assert_eq!(
+        env.config_json(),
+        with_alias_renamed(&config, "src", "team")
+    );
+    assert_eq!(record_keys(&env), ["agent foo team", "agent baz other"]);
+    assert_eq!(
+        env.config_json()["targets"][0]["picks"],
+        serde_json::json!({ "team": ["foo"], "other": ["baz"] })
+    );
+}
+
+#[test]
+fn repo_rename_then_every_command_knows_the_source_by_the_new_alias_only() {
+    // the deployed assets must stay manageable, and the old alias must become free
+    let env = Env::new();
+    let (source, target) = deployed_target(&env);
+    let dir = path_str(target.path());
+    env.run_ok(&["repo", "rename", "src", "team"]);
+    let config = env.config_json();
+
+    // outside the crate dir: there `src` is a folder, so `deploy` would read it as a path
+    let old = env.run_in(env.home.path(), &["deploy", "src", dir]);
+    assert_eq!(code(&old), 1);
+    assert!(
+        stderr(&old).contains("unknown alias src"),
+        "{}",
+        stderr(&old)
+    );
+    assert_eq!(env.config_json(), config);
+
+    source.commit(&[("agents/review/foo.md", AGENT_FOO_V2)], &[]);
+    let updated = env.run(&["update", dir]);
+    assert_eq!(code(&updated), 0, "{}", stderr(&updated));
+    assert!(
+        stdout(&updated).contains("written\tclaude-code\tagent\tfoo\tteam\n"),
+        "{}",
+        stdout(&updated)
+    );
+    assert_eq!(read(agent_file(&target, "foo")), AGENT_FOO_V2);
+
+    let second = claude_target();
+    let by_url = env.run_ok(&["deploy", &source.url(), path_str(second.path())]);
+    assert_eq!(
+        stdout(&by_url),
+        "written\tclaude-code\tagent\tfoo\tteam\nwritten\tclaude-code\tskill\tbar\tteam\n"
+    );
+    let repos = env.config_json()["repos"].clone();
+    assert_eq!(repos.as_array().expect("repos").len(), 1);
+
+    env.run_ok(&["undeploy", "team", dir]);
+    assert!(!agent_file(&target, "foo").exists());
+    assert!(!skill_dir(&target, "bar").exists());
+
+    let other = common::Source::new();
+    other.commit(&[("agents/baz.md", AGENT_BAZ)], &[]);
+    env.run_ok(&["repo", "add", "src", &other.url()]);
+}
+
+#[test]
+fn repo_rename_works_without_git_with_a_gone_source_and_a_deleted_target_dir() {
+    // a label change must work offline and for a target that no longer exists
+    let env = Env::new();
+    let (source, _) = deploy_source(&env, "src");
+    let parent = tempfile::tempdir().expect("parent dir");
+    let gone = parent.path().join("gone");
+    std::fs::create_dir_all(gone.join(".claude")).expect("create target");
+    env.run_ok(&["deploy", "src", path_str(&gone)]);
+    std::fs::remove_dir_all(&gone).expect("delete target");
+    let source_path = source.path();
+    drop(source);
+    assert!(!Path::new(&source_path).exists());
+    let config = env.config_json();
+    let repos_cache = env.cache.path().join("repos");
+    let caches = names(&repos_cache);
+
+    // an empty `PATH` makes every `git` run fail
+    let renamed = env
+        .command(&["repo", "rename", "src", "team"])
+        .env("PATH", "")
+        .output()
+        .expect("run cadep");
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+    assert_eq!(
+        env.config_json(),
+        with_alias_renamed(&config, "src", "team")
+    );
+    assert_eq!(names(&repos_cache), caches);
+    assert!(!gone.exists());
+}
+
+#[test]
+fn repo_rename_refusals_leave_the_config_unchanged() {
+    // a refused rename must not merge two sources or store an alias that `repo add` rejects
+    let env = Env::new();
+    let _source = deploy_source(&env, "src");
+    let _other = add_other_source(&env, &[("agents/baz.md", AGENT_BAZ)]);
+    let target = claude_target();
+    env.run_ok(&["deploy", "src", path_str(target.path()), "foo"]);
+    let config_file = env.config.path().join("cadep.json");
+    let config = read(&config_file);
+    let bad =
+        |alias: &str| format!("invalid alias `{alias}`: does not match ^[a-z0-9]+(-[a-z0-9]+)*$");
+
+    for (alias, new_alias, reason) in [
+        ("nope", "team", "unknown alias `nope`".to_owned()),
+        // the unknown alias is reported before a bad or used new alias
+        ("nope", "Bad_Alias", "unknown alias `nope`".to_owned()),
+        ("nope", "other", "unknown alias `nope`".to_owned()),
+        ("src", "Bad_Alias", bad("Bad_Alias")),
+        ("src", "a--b", bad("a--b")),
+        ("src", "", bad("")),
+        ("src", "other", "alias `other` already exists".to_owned()),
+        ("src", "src", "alias `src` already exists".to_owned()),
+    ] {
+        let args = ["repo", "rename", alias, new_alias];
+        let refused = env.run(&args);
+        assert_eq!(code(&refused), 1, "{args:?}");
+        assert_eq!(stdout(&refused), "", "{args:?}");
+        assert_eq!(stderr(&refused), format!("error: {reason}\n"), "{args:?}");
+        assert_eq!(read(&config_file), config, "{args:?}");
+    }
+}
+
 #[test]
 fn show_of_a_missing_target_is_refused() {
     let env = Env::new();

@@ -13,19 +13,16 @@ use crate::agents::{PROFILES, matches_name_pattern};
 use crate::git;
 use crate::report::error_line;
 use crate::scan;
-use crate::state::{self, Asset, Config, Kind, Record, RepoEntry, Scan, printable, redact, short};
+use crate::state::{
+    self, Asset, Config, Kind, Record, RepoEntry, Scan, Target, printable, redact, short,
+};
 
 const CADEP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn add(alias: &str, url: &str, git_ref: Option<&str>) -> Result<ExitCode> {
-    if !matches_name_pattern(alias) {
-        bail!("invalid alias `{alias}`: does not match ^[a-z0-9]+(-[a-z0-9]+)*$");
-    }
     let path = state::config_path()?;
     let mut config = Config::load(&path)?;
-    if config.repos.iter().any(|repo| repo.alias == alias) {
-        bail!("alias `{alias}` already exists");
-    }
+    check_new_alias(&config, alias)?;
     let url = git::expand_shorthand(url)?;
     if let Some(other) = config
         .repos
@@ -238,6 +235,27 @@ pub fn set_ref(alias: &str, git_ref: &str) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Renames the source `alias` in its entry and in the records and `picks` of all targets
+pub fn rename(alias: &str, new_alias: &str) -> Result<ExitCode> {
+    let path = state::config_path()?;
+    let mut config = Config::load(&path)?;
+    let index = alias_index(&config, alias)?;
+    check_new_alias(&config, new_alias)?;
+    config.repos[index].alias = new_alias.to_owned();
+    for Target { records, picks, .. } in &mut config.targets {
+        for record in records.iter_mut().filter(|record| record.alias == alias) {
+            record.alias = new_alias.to_owned();
+        }
+        // `Config::save` drops the patterns of an alias with no records
+        if let Some(patterns) = picks.remove(alias) {
+            picks.insert(new_alias.to_owned(), patterns);
+        }
+    }
+    config.save(&path)?;
+    eprintln!("renamed {alias} → {new_alias}");
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn remove(alias: &str) -> Result<ExitCode> {
     let path = state::config_path()?;
     let mut config = Config::load(&path)?;
@@ -403,6 +421,17 @@ pub fn fetch_scan(url: &str, git_ref: Option<&str>) -> Result<Scan> {
     git::ensure_cache(&cache)?;
     let commit = git::fetch(&cache, url, git_ref)?;
     scan_for(url, &commit)
+}
+
+/// A new alias must match the name pattern and be free
+fn check_new_alias(config: &Config, alias: &str) -> Result<()> {
+    if !matches_name_pattern(alias) {
+        bail!("invalid alias `{alias}`: does not match ^[a-z0-9]+(-[a-z0-9]+)*$");
+    }
+    if config.repos.iter().any(|repo| repo.alias == alias) {
+        bail!("alias `{alias}` already exists");
+    }
+    Ok(())
 }
 
 /// Whether a registered source has the cache `key`: URLs that differ only in credentials share one

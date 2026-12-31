@@ -111,6 +111,8 @@ enum RepoCommand {
         #[arg(value_name = "REF", allow_hyphen_values = true, value_parser = parse_ref)]
         git_ref: String,
     },
+    /// Change the alias of a source; its deployed assets stay
+    Rename { alias: String, new_alias: String },
     /// Unregister a source
     Remove {
         alias: String,
@@ -181,6 +183,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Repo(RepoCommand::List) => repo::list(),
         Command::Repo(RepoCommand::Show { alias }) => repo::show(&alias),
         Command::Repo(RepoCommand::SetRef { alias, git_ref }) => repo::set_ref(&alias, &git_ref),
+        Command::Repo(RepoCommand::Rename { alias, new_alias }) => repo::rename(&alias, &new_alias),
         Command::Repo(RepoCommand::Remove { alias, undeploy }) => {
             if undeploy {
                 deploy::remove_source(&alias)
